@@ -34,13 +34,18 @@ Delivered across PRs #4, #10, #11, #13 and #14.
   Server — the agent's file side effect is asserted, not just its status.
 - [x] Reference container deployment (`Dockerfile`, `docker-compose.example.yml`)
   with a non-root user, no credential in the image, a read-only root filesystem,
-  and a loopback-published port.
+  and a loopback-published port. Built and run: the container serves `/healthz`,
+  `401`s an unauthenticated MCP call, `421`s a foreign `Host`, `413`s an
+  oversized body, rate-limits to `429`, exits `0` on `SIGTERM`, and completes a
+  real task lifecycle against a live Agent Server through
+  `scripts/e2e_deployed.py`. See the evidence table in
+  [SECURITY.md](SECURITY.md).
 - [ ] Secure relay/tunnel design and implementation if needed.
   Blocked on credentials that do not exist in the validation environment.
   Requirement analysis is complete and recorded in
   [CHATGPT-INTEGRATION.md](CHATGPT-INTEGRATION.md): OpenAI Secure MCP Tunnel
   needs a `tunnel_id` and `CONTROL_PLANE_API_KEY`; a public ingress needs an
-  HTTPS endpoint. Neither is provisioned here.
+  HTTPS endpoint. Neither is provisioned here, so no tunnel claim is made.
 - [ ] OAuth authorization-server mode for ChatGPT. The MCP SDK supplies
   `create_auth_routes` and the `OAuthAuthorizationServerProvider` protocol, so
   this is bounded work rather than a rewrite. It is gated on a consent design —

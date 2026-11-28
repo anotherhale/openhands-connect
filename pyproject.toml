@@ -63,6 +63,8 @@ ignore = [
     # pytest.raises match= is a regex; several tests match plain substrings.
     "RUF043",
 ]
+# Operator-facing scripts report to a terminal, so print is the interface.
+"scripts/*" = ["T20"]
 
 [tool.mypy]
 python_version = "3.12"

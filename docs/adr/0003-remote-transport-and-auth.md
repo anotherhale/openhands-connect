@@ -108,7 +108,7 @@ written down, not as a half-built feature.
 
 ## Verification
 
-- `src/openhands_connect/tests/test_remote_transport.py` — 23 tests covering
+- `src/openhands_connect/tests/test_remote_transport.py` — 27 tests covering
   auth enforcement, fail-closed startup, DNS-rebinding rejection, health
   disclosure, rate limiting, and config validation. Each security control was
   mutation-checked: the control was reverted and the corresponding test
@@ -116,8 +116,39 @@ written down, not as a half-built feature.
 - `src/openhands_connect/tests/test_remote_e2e.py` — opt-in live test that
   starts the app on a real socket, connects with the MCP SDK client, runs a task
   on a live Agent Server, and asserts the agent's file side effect exists.
+- `scripts/e2e_deployed.py` — drives an already-deployed endpoint (the running
+  container, in practice) through the full lifecycle: init, tool discovery,
+  environment listing and health, task creation, polling to a terminal state,
+  log retrieval, and result retrieval. This is the client used to validate the
+  deployment as a deployment rather than as an app instance.
 - Fail-closed startup was verified against the installed binary and entrypoint,
-  not only in unit tests.
+  and again inside the container (`exit 2`), not only in unit tests.
+- On the running container: `401` for a missing and for a wrong token, `421` for
+  a foreign `Host`, `413` for a 2 MB body, `429` after a 120/min budget,
+  `exit 0` on `SIGTERM`, and an audit log free of both credentials.
+
+### Two defects the deployment run found
+
+Both were invisible to the unit gate and to review, and both are now fixed with a
+test that was mutation-checked:
+
+- **`OH_CONNECT_HTTP_PORT` was dead configuration.** The Dockerfile set it and
+  the healthcheck read it, but the application never did. Rebinding the
+  container to another port bound the new port and left the healthcheck probing
+  the default one, so a healthy container reported `unhealthy`. The port now
+  resolves `--port` > `OH_CONNECT_HTTP_PORT` > config file, and the image no
+  longer pins `--port` in `CMD` — a flag would shadow the variable and restore
+  the split.
+- **`create_task` audit rows had no task id.** `_run` only accepted a task id
+  known *before* the call, which a creation call cannot supply, so every
+  successful `create_task` was logged with `task_id: null` and the trail could
+  not tie a bridge call to the conversation it started. `_run` now takes an
+  optional `task_id_of` projection and fills the id in from the result.
+
+A third gap was examined and left as a documented limitation rather than
+"fixed": `principal` is always `"local"`. With one shared bearer token there is
+no per-caller identity, and inventing one would put a fabricated identity in an
+audit log — worse than an honest `"local"`.
 
 ## Follow-ups
 

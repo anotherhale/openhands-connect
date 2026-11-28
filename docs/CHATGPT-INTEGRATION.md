@@ -114,22 +114,55 @@ deliberately leaves to the integrator:
 ## What this bridge provides (verified)
 
 Implemented and covered by tests in `src/openhands_connect/remote.py` and
-`src/openhands_connect/tests/test_remote_transport.py`:
+`src/openhands_connect/tests/test_remote_transport.py`, and — for the first six
+bullets below — re-checked against a **running container** rather than only
+in-process (see `docs/SECURITY.md` for the evidence table):
 
 - Streamable HTTP transport on a configurable path, `/mcp` by default.
 - Bearer-token authentication with a constant-time comparison, and a minimum
   token length so a trivially guessable secret is refused at startup.
 - **Fail-closed startup**: a non-loopback bind with no configured credential is
   refused before the socket opens, with an actionable message. Verified against
-  the installed binary — see `docs/SECURITY.md`.
+  the installed binary and inside the container (`exit 2`).
 - DNS-rebinding protection: a request whose `Host` header is not the configured
   public host, the bind address, or loopback is rejected. Verified: an unknown
   `Host` yields `421`.
 - An unauthenticated `/healthz` that reports liveness and transport/auth mode
   only — no environment ids, no versions, no credential state.
-- Per-client rate limiting.
+- Per-client rate limiting. Verified live: a 120/min budget admits 120 and then
+  returns `429`.
 - A refusal to accept a plaintext `http` public base URL for a non-loopback
   host, because the bearer token would cross the wire in clear text.
+
+## What was verified end to end (and how to repeat it)
+
+`scripts/e2e_deployed.py` drives a **deployed** endpoint over Streamable HTTP —
+not an in-process app — and runs the whole mission workflow:
+
+```bash
+OH_CONNECT_E2E_URL=https://bridge.example.com/mcp \
+OH_CONNECT_E2E_TOKEN=... \
+OH_CONNECT_E2E_ENVIRONMENT=staging \
+uv run python scripts/e2e_deployed.py
+```
+
+It verifies: MCP `initialize`, tool discovery, `list_environments`,
+`check_environment` (including that the credential is *accepted*, not merely
+that the server answered), `create_task`, polling to a terminal state, log
+retrieval, and result retrieval — failing loudly if any step does not hold.
+
+Run against the container on this machine, it completed in ~48 s with real
+evidence rather than a transcript echo: `running -> completed`, 22 log entries,
+a 2035-character result, and an agent report naming the actual branch
+(`feat/remote-mcp-transport-and-deployment`) and commit (`2ddbafb`) of the
+repository it was pointed at. Those values were only knowable by running
+commands in the real workspace, so the result proves the round trip carried a
+real task rather than echoing a canned reply.
+
+The report text is agent output, so it is evidence that the task ran and that
+its answer came back through the bridge — not evidence that every sentence the
+agent wrote is correct. Verify claims about the repository against the
+repository.
 
 ## What is deliberately not claimed
 
@@ -143,6 +176,16 @@ Implemented and covered by tests in `src/openhands_connect/remote.py` and
 - **That bearer mode is useless.** It is the right control for IDE and CLI
   clients, and it remains meaningful behind a tunnel as a second layer. It is
   simply not what ChatGPT's connector UI can be configured with.
+- **Any tunnel product.** No Secure MCP Tunnel, ingress, or reverse proxy was
+  run. What the container validates is the bridge side of the boundary, with
+  the client reaching the container's published port directly.
+- **A cloud-hosted Agent Server.** The E2E used a local Agent Server on
+  `127.0.0.1`. Because Docker Desktop cannot route a container to the macOS
+  host's loopback, a loopback TCP relay inside the container's own network
+  namespace stood in for that hop during validation; it is test scaffolding and
+  is not part of the repository. A real remote deployment names an `https://`
+  Agent Server and needs no such relay — which is exactly why the bridge refuses
+  plaintext `http` to a non-loopback host in the first place.
 
 ## Tools exposed to a connector
 

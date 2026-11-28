@@ -32,6 +32,7 @@ from openhands_connect.remote import HttpSettings, resolve_auth, run_http
 from openhands_connect.service import ConnectService
 
 AUDIT_LOG_ENV_VAR = "OH_CONNECT_AUDIT_LOG"
+HTTP_PORT_ENV_VAR = "OH_CONNECT_HTTP_PORT"
 
 TRANSPORTS = ("stdio", "http")
 
@@ -116,14 +117,39 @@ def _parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _http_port_from_env() -> int | None:
+    """The port from ``OH_CONNECT_HTTP_PORT``, if set.
+
+    Container deployments advertise this variable (the Dockerfile ENV and the
+    healthcheck both use it), so the application has to honour it or the
+    healthcheck probes a port nothing is listening on. Precedence is
+    ``--port`` > this variable > the config file, because the most specific
+    override should win in the order an operator would expect.
+    """
+    raw = os.environ.get(HTTP_PORT_ENV_VAR)
+    if raw is None or not raw.strip():
+        return None
+    try:
+        port = int(raw)
+    except ValueError:
+        raise ConfigurationError(
+            f"{HTTP_PORT_ENV_VAR} must be an integer port, got {raw!r}"
+        ) from None
+    if not 1 <= port <= 65535:
+        raise ConfigurationError(f"{HTTP_PORT_ENV_VAR} must be between 1 and 65535, got {port}")
+    return port
+
+
 def _http_settings(config: LoadedConfig, *, host: str | None, port: int | None) -> HttpSettings:
-    """Combine the config section with command-line overrides.
+    """Combine the config section with environment and command-line overrides.
 
     Command-line values win so an operator can rebind a container without
-    editing a baked-in config file. ``model_copy`` skips field validation, so
-    the overrides are range-checked here rather than trusted: a bad ``--port``
-    would otherwise surface as an ``OverflowError`` from inside asyncio at bind
-    time, naming neither the flag nor the config.
+    editing a baked-in config file, and ``OH_CONNECT_HTTP_PORT`` sits between
+    the flag and the config file so a container image can carry its port as
+    configuration. ``model_copy`` skips field validation, so the overrides are
+    range-checked here rather than trusted: a bad ``--port`` would otherwise
+    surface as an ``OverflowError`` from inside asyncio at bind time, naming
+    neither the flag nor the config.
     """
     if port is not None and not 1 <= port <= 65535:
         raise ConfigurationError(f"--port must be between 1 and 65535, got {port}")
@@ -131,8 +157,9 @@ def _http_settings(config: LoadedConfig, *, host: str | None, port: int | None) 
     updates: dict[str, object] = {}
     if host is not None:
         updates["host"] = host
-    if port is not None:
-        updates["port"] = port
+    resolved_port = port if port is not None else _http_port_from_env()
+    if resolved_port is not None:
+        updates["port"] = resolved_port
     return base.model_copy(update=updates) if updates else base
 
 

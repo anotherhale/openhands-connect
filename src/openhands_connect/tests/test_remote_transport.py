@@ -287,6 +287,37 @@ def test_cli_port_override_is_validated(tmp_path: Any) -> None:
         _http_settings(config, host=None, port=0)
 
 
+def test_http_port_env_var_is_honoured(tmp_path: Any, monkeypatch: Any) -> None:
+    """``OH_CONNECT_HTTP_PORT`` must reach the listener, not just the healthcheck.
+
+    The Dockerfile and compose healthcheck both probe ``$OH_CONNECT_HTTP_PORT``.
+    While the application ignored it, a container started with a different port
+    bound one port and had its healthcheck probe another, so it reported
+    unhealthy while serving perfectly — a deployment bug the unit gate missed
+    because nothing exercised the variable.
+    """
+    from openhands_connect.mcp_server.__main__ import _http_settings
+
+    path = _write_config(tmp_path, "server:\n  host: 127.0.0.1\n  port: 9999\n")
+    config = load_config(path, env={"OH_TEST_API_KEY": "k"})
+
+    monkeypatch.setenv("OH_CONNECT_HTTP_PORT", "8080")
+    assert _http_settings(config, host=None, port=None).port == 8080
+    # An explicit flag is more specific than the environment, so it wins.
+    assert _http_settings(config, host=None, port=7777).port == 7777
+
+    monkeypatch.delenv("OH_CONNECT_HTTP_PORT")
+    assert _http_settings(config, host=None, port=None).port == 9999
+
+    monkeypatch.setenv("OH_CONNECT_HTTP_PORT", "not-a-port")
+    with pytest.raises(ConfigurationError, match="OH_CONNECT_HTTP_PORT"):
+        _http_settings(config, host=None, port=None)
+
+    monkeypatch.setenv("OH_CONNECT_HTTP_PORT", "70000")
+    with pytest.raises(ConfigurationError, match="OH_CONNECT_HTTP_PORT"):
+        _http_settings(config, host=None, port=None)
+
+
 def test_cli_host_override_still_requires_a_token(tmp_path: Any) -> None:
     """Rebinding from loopback to routable via ``--host`` must not skip the token check.
 

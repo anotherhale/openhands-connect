@@ -120,10 +120,49 @@ how a container accepts traffic. The bearer requirement above is what makes
 that bind safe, which is why publishing the port without a token is impossible
 rather than merely discouraged.
 
-**Status:** the image has not been built or run in this environment (no Docker
-daemon was available). The `pip install --prefix` step it relies on, and the
-installed entrypoint, were verified directly; treat the Docker layer itself as
-unverified until a build is recorded.
+**Status: built and exercised as a running container.** Docker 29.9.2 with
+`python:3.13-slim`, image ~267 MB. The following were observed on the running
+container rather than inferred:
+
+| Property | Evidence |
+| --- | --- |
+| Non-root | `id` reports `uid=10001(connect)`, no supplementary groups |
+| Fail-closed, no config | `exit 2`, `config file not found: /etc/openhands-connect/environments.yaml` |
+| Fail-closed, routable bind without token | `exit 2`, refuses to start |
+| Health endpoint | `GET /healthz` → `200`, body names no environment, host, or version of upstream |
+| Unauthenticated MCP call | `401` |
+| Wrong bearer token | `401` |
+| Foreign `Host` header (DNS rebinding) | `421 Misdirected Request` |
+| 2 MB request body | `413` |
+| 125 requests against a 120/min budget | first 120 admitted, then `429` |
+| Graceful shutdown (`SIGTERM`) | lifespan teardown logged, `exit 0` |
+| Audit log | written, contains neither the bearer token nor the upstream credential |
+| No baked secrets | image env carries no credential; `GPG_KEY` is the public python-image key |
+
+**Two defects were found by running it, not by reading it**, and both are fixed
+and covered by mutation-checked tests:
+
+1. `OH_CONNECT_HTTP_PORT` was advertised by the Dockerfile ENV and probed by the
+   healthcheck, but the application never read it. Starting the container on a
+   different port made it bind one port while the healthcheck probed another, so
+   a perfectly healthy container reported `unhealthy`. The variable is now
+   honoured with `--port` > `OH_CONNECT_HTTP_PORT` > config-file precedence, and
+   the image no longer passes `--port` in `CMD` (a flag would outrank the
+   variable and reintroduce the same split).
+2. Every successful `create_task` audit row recorded `task_id: null`, because the
+   id was only accepted if known before the call. The audit trail could not
+   answer "which task did the bridge start". The created task's id is now filled
+   in from the result.
+
+**Still unverified:** the image is not built in CI (the hosted workflow has no
+container build), so a specific digest is not reproducible from the repository;
+and no TLS-terminating ingress has been exercised in front of it.
+
+**Audit limitation, stated rather than papered over:** every audit event records
+`principal: "local"`. With a single shared bearer token there is no per-caller
+identity to record, so the trail attributes operations to the bridge, not to a
+person. A deployment that needs per-caller attribution must put an authenticating
+proxy in front and forward a verified identity; the bridge does not invent one.
 
 ## ChatGPT and other cloud clients
 

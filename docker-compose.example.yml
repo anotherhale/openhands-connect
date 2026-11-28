@@ -24,6 +24,11 @@ services:
     environment:
       OH_CONNECT_CONFIG: /etc/openhands-connect/environments.yaml
       OH_CONNECT_AUDIT_LOG: /var/log/openhands-connect/audit.jsonl
+      # One source of truth for the port: the app binds it and the healthcheck
+      # probes it. Hardcoding 8765 in the healthcheck instead let a changed port
+      # bind successfully while the healthcheck failed, marking a healthy
+      # container unhealthy.
+      OH_CONNECT_HTTP_PORT: "8765"
       # Names only — the values are supplied from the host environment below.
       OH_CONNECT_HTTP_TOKEN: ${OH_CONNECT_HTTP_TOKEN:?set OH_CONNECT_HTTP_TOKEN}
       OH_AGENT_SESSION_KEY: ${OH_AGENT_SESSION_KEY:?set OH_AGENT_SESSION_KEY}
@@ -48,8 +53,9 @@ services:
         - python
         - -c
         - |
-          import sys, urllib.request
-          sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:8765/healthz", timeout=3).status == 200 else 1)
+          import os, sys, urllib.request
+          port = os.environ.get("OH_CONNECT_HTTP_PORT", "8765")
+          sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:" + port + "/healthz", timeout=3).status == 200 else 1)
       interval: 30s
       timeout: 5s
       retries: 3

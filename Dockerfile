@@ -1,8 +1,12 @@
 # Dockerfile for OpenHands Connect in remote (Streamable HTTP) mode.
 #
-# STATUS: not built or run in CI. Docker was unavailable on the machine this was
-# written on, so the image is unverified — build and run it before relying on
-# it, and treat the first successful build as the evidence.
+# STATUS: built and exercised locally (Docker 29.9.2, python:3.13-slim). Verified
+# as a running container: starts non-root (uid 10001), fails closed with exit 2
+# when no bearer token is configured on a routable bind, serves /healthz
+# unauthenticated, 401s an unauthenticated MCP initialize, and completes a real
+# MCP task lifecycle against a live Agent Server. NOT built in CI — there is no
+# container build in the hosted workflow, so rebuild locally before relying on a
+# specific digest.
 #
 # Design notes:
 # * Two stages, so the runtime image carries no build toolchain.
@@ -56,5 +60,8 @@ EXPOSE 8765
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
     CMD python -c "import os, sys, urllib.request; port = os.environ.get('OH_CONNECT_HTTP_PORT', '8765'); sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:' + port + '/healthz', timeout=3).status == 200 else 1)"
 
+# The port comes from OH_CONNECT_HTTP_PORT, not a --port flag: the healthcheck
+# above probes the same variable, so the two cannot disagree. Passing --port
+# here would outrank the variable and make an overridden port unreachable.
 ENTRYPOINT ["openhands-connect", "--transport", "http"]
-CMD ["--host", "0.0.0.0", "--port", "8765"]
+CMD ["--host", "0.0.0.0"]

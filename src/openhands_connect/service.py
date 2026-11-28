@@ -112,6 +112,7 @@ class ConnectService:
             environment,
             Operation.CREATE_TASK,
             lambda: self.provider.create_task(environment, request),
+            task_id_of=lambda task: task.id,
         )
 
     async def send_task_message(
@@ -158,7 +159,17 @@ class ConnectService:
         action: Callable[[], Awaitable[_T]],
         *,
         task_id: TaskId | None = None,
+        task_id_of: Callable[[_T], TaskId] | None = None,
     ) -> _T:
+        """Run one provider call and record exactly one audit event for it.
+
+        ``task_id`` names the task an operation acts on. Operations that
+        *create* a task cannot know it up front, so they pass ``task_id_of``
+        and the id is filled in from the result: an audit trail whose
+        ``create_task`` rows all say ``task_id: null`` cannot answer "which
+        task did this bridge start", which is the first question anyone asks
+        of it.
+        """
         try:
             result = await action()
         except ProviderAmbiguousWrite as exc:
@@ -222,7 +233,7 @@ class ConnectService:
                 environment_id=environment.id,
                 operation=operation,
                 outcome=AuditOutcome.SUCCEEDED,
-                task_id=task_id,
+                task_id=task_id_of(result) if task_id_of is not None else task_id,
             )
         )
         return result

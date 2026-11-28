@@ -75,6 +75,27 @@ async def test_successful_call_emits_succeeded_audit(
     assert event.environment_id == "local"
 
 
+async def test_create_task_audit_records_the_created_task_id(
+    service: ConnectService, audit: RecordingAudit
+) -> None:
+    """``create_task`` cannot name its task up front, so the id comes from the result.
+
+    While ``_run`` only accepted a pre-known ``task_id``, every successful
+    ``create_task`` row in the audit trail carried ``task_id: null``. That left
+    the trail unable to answer which task the bridge started — the first
+    question asked of an audit log after an incident, and the only link between
+    a bridge call and the upstream conversation it spawned.
+    """
+    task = await service.create_task("local", TaskRequest(prompt="do work"))
+
+    assert len(audit.events) == 1
+    event = audit.events[0]
+    assert event.outcome is AuditOutcome.SUCCEEDED
+    assert event.operation is Operation.CREATE_TASK
+    assert event.task_id == task.id
+    assert event.task_id is not None
+
+
 async def test_provider_failure_emits_failed_audit_and_reraises(
     environment, audit: RecordingAudit
 ) -> None:
