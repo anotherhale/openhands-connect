@@ -1,0 +1,448 @@
+"""Remote MCP transport (Streamable HTTP).
+
+This module is the only place that knows how the MCP server is *served*. The
+tool surface and the service layer are transport-agnostic: both stdio and HTTP
+drive the same ``MCPServer`` instance built by ``build_server``, so no handler
+is duplicated and no policy check is skipped by choosing a transport.
+
+Why the SDK's transport rather than a hand-written ASGI app: the Streamable
+HTTP session protocol (session ids, resumability, SSE framing) is easy to get
+subtly wrong, and a subtle mistake is a protocol-interop bug rather than a
+visible failure. ``MCPServer.streamable_http_app`` supplies it, along with DNS
+rebinding protection and bearer-token enforcement, both of which this module
+configures rather than reimplements.
+
+Security posture, in order of precedence:
+
+1. Nothing is served over HTTP unless HTTP was explicitly selected. There is no
+   fallback from stdio, and no fallback to an unauthenticated socket.
+2. A non-loopback bind address requires a bearer token. An operator cannot
+   publish a task-execution gateway on a routable interface without a
+   credential, because that is the one misconfiguration that is both easy and
+   expensive.
+3. The health endpoint is deliberately unauthenticated and deliberately empty of
+   detail: it answers a load balancer, not a stranger, so it reports liveness
+   and identity only — never an environment id, credential state, or version
+   matrix that would help reconnaissance.
+"""
+
+from __future__ import annotations
+
+import hmac
+import logging
+import time
+from dataclasses import dataclass, field
+from typing import Any
+
+import uvicorn
+from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.settings import AuthSettings
+from mcp.server.mcpserver import MCPServer
+from mcp.server.transport_security import TransportSecuritySettings
+from pydantic import BaseModel, ConfigDict, Field, field_validator
+from starlette.applications import Starlette
+from starlette.requests import Request
+from starlette.responses import JSONResponse
+from starlette.types import ASGIApp, Receive, Scope, Send
+
+from openhands_connect.domain.errors import ConfigurationError
+from openhands_connect.domain.models import is_loopback_host
+
+LOGGER = logging.getLogger(__name__)
+
+DEFAULT_HOST = "127.0.0.1"
+DEFAULT_PORT = 8765
+DEFAULT_MCP_PATH = "/mcp"
+DEFAULT_HEALTH_PATH = "/healthz"
+DEFAULT_MAX_REQUEST_BODY_BYTES = 1_048_576
+DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS = 1800.0
+DEFAULT_MAX_SESSIONS = 256
+DEFAULT_RATE_LIMIT_PER_MINUTE = 120
+
+#: A bearer token shorter than this is treated as a misconfiguration rather
+#: than accepted. It cannot be distinguished from a placeholder or a typo, and
+#: this gateway can start an agent that edits files.
+MIN_BEARER_TOKEN_LENGTH = 16
+
+
+class HttpSettings(BaseModel):
+    """Validated settings for the remote transport.
+
+    Validation happens at load time and fails closed: an operator hears about a
+    publishable-without-auth bind, a plaintext public URL, or a missing token
+    when the process starts, not when the first request arrives.
+    """
+
+    model_config = ConfigDict(extra="forbid", str_strip_whitespace=True)
+
+    host: str = DEFAULT_HOST
+    port: int = Field(default=DEFAULT_PORT, ge=1, le=65535)
+    mcp_path: str = DEFAULT_MCP_PATH
+    health_path: str = DEFAULT_HEALTH_PATH
+    #: How the server believes clients reach it. Drives OAuth metadata and the
+    #: scheme check; it is never used to route a request.
+    public_base_url: str | None = None
+    #: Name of the env var holding the bearer token. The value is read at call
+    #: time and never stored on this model, so config objects stay loggable.
+    auth_token_env_var: str | None = None
+    #: Optional external OAuth authorization server. When set, the protected
+    #: resource metadata advertised to clients points there instead of at this
+    #: server, which has no authorization endpoints of its own.
+    oauth_issuer_url: str | None = None
+    trust_forwarded_proto: bool = True
+    allowed_hosts: list[str] = Field(default_factory=list)
+    allowed_origins: list[str] = Field(default_factory=list)
+    max_request_body_bytes: int = Field(
+        default=DEFAULT_MAX_REQUEST_BODY_BYTES, ge=1024, le=16 * 1024 * 1024
+    )
+    session_idle_timeout_seconds: float = Field(
+        default=DEFAULT_SESSION_IDLE_TIMEOUT_SECONDS, gt=0, le=86400
+    )
+    max_sessions: int = Field(default=DEFAULT_MAX_SESSIONS, ge=1, le=10000)
+    keep_alive_timeout_seconds: int = Field(default=65, ge=1, le=600)
+    #: Requests allowed per client per minute on the MCP path. 0 disables the
+    #: limiter, which is only sensible behind a proxy that already limits.
+    rate_limit_per_minute: int = Field(default=DEFAULT_RATE_LIMIT_PER_MINUTE, ge=0)
+
+    @field_validator("mcp_path", "health_path")
+    @classmethod
+    def _absolute_path(cls, value: str) -> str:
+        if not value.startswith("/"):
+            raise ValueError("path must start with '/'")
+        if value in {"/", ""}:
+            raise ValueError("path must name an endpoint, not the root")
+        return value
+
+    @field_validator("auth_token_env_var")
+    @classmethod
+    def _env_var_name(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        if not value.strip():
+            # An empty name would read as "no token configured" and silently
+            # downgrade an authenticated listener to an anonymous one.
+            raise ValueError("auth_token_env_var must name a variable, or be omitted")
+        return value
+
+    @field_validator("public_base_url")
+    @classmethod
+    def _validate_public_url(cls, value: str | None) -> str | None:
+        if value is None:
+            return None
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(value)
+        if parts.scheme not in {"https", "http"} or not parts.hostname:
+            raise ValueError("public_base_url must be an absolute http(s) URL")
+        if parts.scheme == "http" and not is_loopback_host(parts.hostname):
+            raise ValueError(
+                "public_base_url must be https for a non-loopback host: the bearer "
+                "token would otherwise travel in clear text"
+            )
+        return value.rstrip("/")
+
+    def requires_auth(self) -> bool:
+        """A credential is mandatory unless the listener is loopback-only."""
+        return self.auth_token_env_var is not None or not is_loopback_host(self.host)
+
+
+class StaticTokenVerifier:
+    """Bearer verifier for a single operator-provisioned token.
+
+    This is the minimum robust mechanism for a first release: one token, one
+    deployment, rotated by restarting with a new value. Anything richer (OAuth
+    authorization server, per-user identity) is a larger surface than a bridge
+    that launches agents needs on day one, and ``oauth_issuer_url`` lets an
+    operator delegate that to their existing identity provider instead.
+    """
+
+    def __init__(self, token: str) -> None:
+        if len(token) < MIN_BEARER_TOKEN_LENGTH:
+            raise ConfigurationError(
+                f"bearer token is too short (minimum {MIN_BEARER_TOKEN_LENGTH} characters); "
+                "generate one with `python -c 'import secrets;"
+                "print(secrets.token_urlsafe(32))'`"
+            )
+        self._token = token
+
+    async def verify_token(self, token: str) -> AccessToken | None:
+        # compare_digest keeps the comparison time independent of how many
+        # leading characters matched, so the endpoint cannot be used as a
+        # character-at-a-time oracle.
+        if not hmac.compare_digest(token, self._token):
+            return None
+        return AccessToken(token=token, client_id="openhands-connect", scopes=[])
+
+
+@dataclass
+class _ClientWindow:
+    started: float
+    count: int
+
+
+@dataclass
+class RateLimiter:
+    """Fixed-window per-client limiter for the MCP path.
+
+    A fixed window is deliberate: a sliding window costs more state per client
+    for no material benefit here, where the aim is to stop a runaway client or a
+    credential-stuffing loop, not to shape traffic precisely.
+    """
+
+    limit_per_minute: int
+    _windows: dict[str, _ClientWindow] = field(default_factory=dict)
+    _window_seconds: float = 60.0
+
+    def allow(self, client: str, now: float | None = None) -> bool:
+        if self.limit_per_minute <= 0:
+            return True
+        current = time.monotonic() if now is None else now
+        window = self._windows.get(client)
+        if window is None or current - window.started >= self._window_seconds:
+            self._windows[client] = _ClientWindow(started=current, count=1)
+            return True
+        if window.count >= self.limit_per_minute:
+            return False
+        window.count += 1
+        return True
+
+
+class RateLimitMiddleware:
+    """Pure ASGI middleware so SSE responses are never buffered.
+
+    ``BaseHTTPMiddleware`` would wrap the response body, which breaks the
+    long-lived event stream the transport relies on, so this passes messages
+    through untouched.
+    """
+
+    def __init__(self, app: ASGIApp, *, path: str, limiter: RateLimiter) -> None:
+        self.app = app
+        self.path = path
+        self.limiter = limiter
+
+    async def __call__(self, scope: Scope, receive: Receive, send: Send) -> None:
+        if scope["type"] != "http" or not scope.get("path", "").startswith(self.path):
+            await self.app(scope, receive, send)
+            return
+        client = scope.get("client")
+        key = client[0] if client else "unknown"
+        if not self.limiter.allow(key):
+            await _send_json(
+                send, 429, {"error": "rate_limited", "error_description": "Too many requests"}
+            )
+            return
+        await self.app(scope, receive, send)
+
+
+async def _send_json(send: Send, status: int, body: dict[str, Any]) -> None:
+    import json
+
+    payload = json.dumps(body).encode()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"application/json"),
+                (b"content-length", str(len(payload)).encode()),
+                (b"cache-control", b"no-store"),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": payload})
+
+
+def _effective_hosts(settings: HttpSettings) -> list[str]:
+    """Hosts to accept in the Host header.
+
+    The bind host and the public host are always included, plus the loopback
+    forms, so a health check from the same machine is not rejected. Anything
+    else must be listed explicitly: with DNS rebinding protection on, an
+    unlisted Host is refused, which is what stops a page on another origin from
+    resolving a hostile name to this server and driving it.
+    """
+    hosts: list[str] = list(settings.allowed_hosts)
+    for host in (settings.host, "127.0.0.1", "localhost", "[::1]"):
+        if not host:
+            continue
+        for port in ("", f":{settings.port}"):
+            candidate = f"{host}{port}"
+            if candidate not in hosts:
+                hosts.append(candidate)
+    if settings.public_base_url:
+        from urllib.parse import urlsplit
+
+        parts = urlsplit(settings.public_base_url)
+        if parts.netloc and parts.netloc not in hosts:
+            hosts.append(parts.netloc)
+        if parts.hostname and parts.hostname not in hosts:
+            hosts.append(parts.hostname)
+    return hosts
+
+
+def _effective_origins(settings: HttpSettings) -> list[str]:
+    origins: list[str] = list(settings.allowed_origins)
+    for host in ("127.0.0.1", "localhost", "[::1]"):
+        for port in ("", f":{settings.port}"):
+            for scheme in ("http", "https"):
+                candidate = f"{scheme}://{host}{port}"
+                if candidate not in origins:
+                    origins.append(candidate)
+    if settings.public_base_url and settings.public_base_url not in origins:
+        origins.append(settings.public_base_url)
+    return origins
+
+
+def _issuer_and_resource(settings: HttpSettings) -> tuple[str, str]:
+    """OAuth metadata advertised to MCP clients.
+
+    Both fields are required by the SDK's ``AuthSettings`` even when no OAuth
+    authorization server is in play, because the bearer middleware is only
+    wired when ``auth`` is present. When ``oauth_issuer_url`` is unset the
+    server advertises itself as the issuer; the metadata then documents a
+    resource with no authorization endpoints, which is honest for a
+    static-token deployment and can be pointed at a real IdP with one setting.
+    """
+    resource = f"{settings.public_base_url or f'http://{settings.host}:{settings.port}'}{settings.mcp_path}"
+    issuer = (
+        settings.oauth_issuer_url
+        or settings.public_base_url
+        or f"http://{settings.host}:{settings.port}"
+    )
+    return issuer, resource
+
+
+def resolve_auth(
+    settings: HttpSettings, token: str | None
+) -> tuple[AuthSettings | None, StaticTokenVerifier | None]:
+    """Build the auth pair for ``MCPServer``'s constructor.
+
+    The MCP SDK wires its bearer middleware only when ``AuthSettings`` is passed
+    at construction, so auth is a property of the server object, not of the
+    Starlette app. This helper keeps that pairing in one place so callers cannot
+    supply one without the other.
+
+    ``None`` is legal only for a loopback bind; the check is repeated here so a
+    programmatic caller cannot bypass ``HttpSettings``.
+    """
+    if token is None:
+        if settings.requires_auth():
+            raise ConfigurationError(
+                f"refusing to serve on {settings.host!r} without a bearer token: set "
+                "auth_token_env_var and export that variable, or bind to 127.0.0.1"
+            )
+        return None, None
+
+    issuer, resource = _issuer_and_resource(settings)
+    return (
+        AuthSettings.model_validate(
+            {
+                "issuer_url": issuer,
+                "resource_server_url": resource,
+                "validate_token_resource": False,
+            }
+        ),
+        StaticTokenVerifier(token),
+    )
+
+
+def build_http_app(server: MCPServer, settings: HttpSettings) -> Starlette:
+    """Build the Starlette app that serves ``server`` over Streamable HTTP.
+
+    Auth must already be on ``server`` (see ``resolve_auth``); it is verified
+    here rather than re-applied, because the SDK binds it into the server object
+    and a second application would be silently ignored.
+    """
+    if settings.requires_auth() and server.settings.auth is None:
+        raise ConfigurationError(
+            f"refusing to serve on {settings.host!r} without a bearer token: set "
+            "auth_token_env_var and export that variable, or bind to 127.0.0.1"
+        )
+
+    security = TransportSecuritySettings(
+        enable_dns_rebinding_protection=True,
+        allowed_hosts=_effective_hosts(settings),
+        allowed_origins=_effective_origins(settings),
+    )
+
+    # Health is registered as a custom route: those bypass the bearer check by
+    # design, which is exactly what a liveness probe needs. It reports identity
+    # and liveness only. The SDK's decorator is untyped, so it needs an ignore
+    # on its own line; the handler below is fully annotated.
+    @server.custom_route(settings.health_path, methods=["GET"], include_in_schema=False)  # type: ignore[untyped-decorator]
+    async def health(_request: Request) -> JSONResponse:
+        from openhands_connect.mcp_server.server import SERVER_NAME, SERVER_VERSION
+
+        return JSONResponse(
+            {
+                "status": "ok",
+                "name": SERVER_NAME,
+                "version": SERVER_VERSION,
+                "transport": "streamable-http",
+                "auth": "bearer" if server.settings.auth is not None else "none",
+            },
+            headers={"cache-control": "no-store"},
+        )
+
+    app: Starlette = server.streamable_http_app(
+        streamable_http_path=settings.mcp_path,
+        transport_security=security,
+        max_request_body_size=settings.max_request_body_bytes,
+        session_idle_timeout=settings.session_idle_timeout_seconds,
+        max_sessions=settings.max_sessions,
+        host=settings.host,
+    )
+
+    if settings.rate_limit_per_minute > 0:
+        app.add_middleware(
+            RateLimitMiddleware,
+            path=settings.mcp_path,
+            limiter=RateLimiter(settings.rate_limit_per_minute),
+        )
+    return app
+
+
+def run_http(
+    server: MCPServer,
+    settings: HttpSettings,
+    *,
+    log_level: str = "info",
+) -> None:
+    """Serve ``server`` over Streamable HTTP until interrupted.
+
+    ``server`` must already carry its auth settings (built with ``resolve_auth``);
+    the app construction verifies that and refuses to serve a routable address
+    without a credential.
+    """
+    app = build_http_app(server, settings)
+    config = uvicorn.Config(
+        app,
+        host=settings.host,
+        port=settings.port,
+        log_level=log_level,
+        timeout_keep_alive=settings.keep_alive_timeout_seconds,
+        # The transport is stateless HTTP; server-header and date disclosure is
+        # off because it only aids reconnaissance.
+        server_header=False,
+        date_header=False,
+        proxy_headers=settings.trust_forwarded_proto,
+        # Forwarded headers are honoured only from a proxy that is itself
+        # local, so a client reaching the port directly cannot spoof its
+        # address into rate-limit keys or logs.
+        forwarded_allow_ips="127.0.0.1" if settings.trust_forwarded_proto else None,
+    )
+    uvicorn.Server(config).run()
+
+
+__all__ = [
+    "DEFAULT_HOST",
+    "DEFAULT_MCP_PATH",
+    "DEFAULT_PORT",
+    "MIN_BEARER_TOKEN_LENGTH",
+    "HttpSettings",
+    "RateLimitMiddleware",
+    "RateLimiter",
+    "StaticTokenVerifier",
+    "build_http_app",
+    "run_http",
+]

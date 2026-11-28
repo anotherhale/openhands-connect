@@ -1,0 +1,64 @@
+# Reference deployment for OpenHands Connect in remote (Streamable HTTP) mode.
+#
+# Copy this file, edit the mounts, and provide the two kinds of secret through
+# the *host* environment (never in this file, never in an image):
+#
+#   OH_CONNECT_HTTP_TOKEN   bearer token clients must present
+#   OH_AGENT_SESSION_KEY    the Agent Server session API key
+#
+# Generate the bearer token with:  python -c 'import secrets;print(secrets.token_urlsafe(32))'
+#
+# Publish the port only to localhost. Exposing it needs a TLS-terminating
+# ingress or OpenAI's Secure MCP Tunnel; publishing 8765 to 0.0.0.0 across the
+# internet sends bearer tokens in clear text.
+
+services:
+  openhands-connect:
+    build: .
+    image: openhands-connect:0.1.0
+    restart: unless-stopped
+    ports:
+      # Host loopback only. Change to "127.0.0.1:8765:8765" if the ingress runs
+      # in another container on the same default network.
+      - "127.0.0.1:8765:8765"
+    environment:
+      OH_CONNECT_CONFIG: /etc/openhands-connect/environments.yaml
+      OH_CONNECT_AUDIT_LOG: /var/log/openhands-connect/audit.jsonl
+      # Names only — the values are supplied from the host environment below.
+      OH_CONNECT_HTTP_TOKEN: ${OH_CONNECT_HTTP_TOKEN:?set OH_CONNECT_HTTP_TOKEN}
+      OH_AGENT_SESSION_KEY: ${OH_AGENT_SESSION_KEY:?set OH_AGENT_SESSION_KEY}
+    volumes:
+      # Read-only: the service has no reason to modify its own config.
+      - ./config/environments.yaml:/etc/openhands-connect/environments.yaml:ro
+      - audit-logs:/var/log/openhands-connect
+    read_only: true
+    tmpfs:
+      # Some libraries want a writable temp dir even when the root fs is ro.
+      - /tmp:size=16m,mode=1777
+    security_opt:
+      - no-new-privileges:true
+    cap_drop:
+      - ALL
+    # The agent work area. Mount the directory the agent is allowed to touch,
+    # not the host home directory.
+    working_dir: /home/connect
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - |
+          import sys, urllib.request
+          sys.exit(0 if urllib.request.urlopen("http://127.0.0.1:8765/healthz", timeout=3).status == 200 else 1)
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 10s
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+
+volumes:
+  audit-logs:

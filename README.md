@@ -12,7 +12,9 @@ OpenHands Connect bridges conversational AI clients to OpenHands execution envir
 
 A local MCP server that connects to **one explicitly configured** OpenHands
 Agent Server, reports connectivity, submits a task, and exposes task status,
-bounded logs, follow-up messages, and stop.
+bounded logs, follow-up messages, and stop. It speaks stdio for a client that
+spawns it, and Streamable HTTP for a networked client that presents a bearer
+token.
 
 | MCP tool | Effect |
 |---|---|
@@ -138,6 +140,38 @@ timestamp, and outcome — not prompt or output text.
 }
 ```
 
+### Serve remote MCP clients (Streamable HTTP)
+
+stdio only works for a client that spawns the process. To let an IDE extension,
+MCP Inspector, or another networked client connect, run the HTTP transport:
+
+```bash
+export OH_CONNECT_HTTP_TOKEN="$(python -c 'import secrets;print(secrets.token_urlsafe(32))')"
+uv run openhands-connect --transport http --host 127.0.0.1 --port 8765
+```
+
+Clients then connect to `http://127.0.0.1:8765/mcp` with
+`Authorization: Bearer $OH_CONNECT_HTTP_TOKEN`; liveness is at `/healthz` and
+needs no credential.
+
+Two behaviours are worth knowing before exposing it:
+
+- **A non-loopback bind without a token is refused at startup.** A reachable
+  endpoint here can start agents, so it fails closed rather than warning.
+  Configuring the token also enforces it on loopback.
+- **ChatGPT cannot use this endpoint directly.** Its custom connectors accept
+  OAuth or no authentication, never a static token, and it cannot reach a
+  loopback or SSH-forwarded address. See
+  [docs/CHATGPT-INTEGRATION.md](docs/CHATGPT-INTEGRATION.md) for the tunnel and
+  OAuth options and exactly what is verified.
+
+Config equivalents live in the `server:` block of
+`examples/environments.example.yaml`; `--host`/`--port` override them. For a
+containerised deployment see `Dockerfile` and `docker-compose.example.yml`.
+Security rationale and the verification record are in
+[docs/SECURITY.md](docs/SECURITY.md) and
+[ADR 0003](docs/adr/0003-remote-transport-and-auth.md).
+
 ## Validate
 
 ```bash
@@ -171,11 +205,13 @@ A local Agent Server authenticates with the `X-Session-API-Key` header, not
   pass the returned `next_cursor` back as `cursor` to walk further, and stop when
   `has_more` is false. Omit `sort_order` when continuing — the cursor carries its
   own direction.
-- **Remote environments are supported over HTTPS; a relay/tunnel is not.**
-  `https://` targets work directly. What v0.1 does not provide is a relay or
-  tunnel to reach a server that is not network-addressable from the client, nor
-  a hosted credential broker. There is also no failover: if a remote is down the
-  call fails, it never retries against another environment.
+- **Remote environments are supported over HTTPS, and the bridge can serve
+  remote clients over Streamable HTTP.** `https://` targets work directly, and
+  `--transport http` exposes this server over the network with a bearer token.
+  What is still absent is a relay or tunnel to reach an Agent Server that is not
+  network-addressable from the *bridge*, and a hosted credential broker. There is
+  also no failover: if a remote is down the call fails, it never retries against
+  another environment.
 - Single provider (`openhands`). The adapter boundary exists so others can be
   added.
 - **Agent profiles are referenced by name or ID, but cannot be listed.** There is
