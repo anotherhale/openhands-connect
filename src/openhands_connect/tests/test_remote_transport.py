@@ -8,6 +8,7 @@ network or an Agent Server, so the suite stays in the default (no-network) gate.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import subprocess
 import sys
@@ -197,6 +198,35 @@ def test_configured_public_host_is_accepted() -> None:
         assert response.status_code == 200, response.text
 
 
+def test_foreign_origin_header_is_rejected() -> None:
+    """A browser on another origin must not be able to drive this server.
+
+    DNS-rebinding protection covers the ``Host`` header; without an ``Origin``
+    check a page on ``evil.example`` that can reach the port could still POST a
+    browser request here. A present-but-foreign ``Origin`` must be refused, and
+    a same-origin one accepted, so the control is shown to discriminate rather
+    than reject everything.
+    """
+    with _client(_app()) as client:
+        foreign = _initialize(
+            client,
+            {"Authorization": f"Bearer {TOKEN}", "Origin": "https://evil.example"},
+        )
+        assert foreign.status_code == 403, foreign.text
+
+        same = _initialize(
+            client,
+            {"Authorization": f"Bearer {TOKEN}", "Origin": "http://127.0.0.1:8765"},
+        )
+        assert same.status_code == 200, same.text
+
+
+def test_absent_origin_header_is_accepted() -> None:
+    """Non-browser clients (CLI, IDE, MCP SDK) send no Origin and must work."""
+    with _client(_app()) as client:
+        assert _initialize(client, {"Authorization": f"Bearer {TOKEN}"}).status_code == 200
+
+
 # --- Rate limiting -----------------------------------------------------------
 
 
@@ -218,6 +248,136 @@ def test_rate_limiter_is_per_client() -> None:
 def test_rate_limiter_disabled_when_zero() -> None:
     limiter = RateLimiter(limit_per_minute=0)
     assert all(limiter.allow("c", now=0.0) for _ in range(1000))
+
+
+# --- Forwarded-header trust --------------------------------------------------
+
+
+def test_forwarded_trust_is_off_by_default() -> None:
+    """Trusting X-Forwarded-* by default lets a direct client spoof its address."""
+    assert HttpSettings().trust_forwarded_proto is False
+
+
+def test_forwarded_trust_without_named_proxies_is_rejected() -> None:
+    """Enabling forwarded trust without naming a proxy fails closed at load time."""
+    with pytest.raises(ValueError, match="trusted_proxy_ips"):
+        HttpSettings(trust_forwarded_proto=True)
+
+
+def test_forwarded_trust_with_named_proxies_is_accepted() -> None:
+    settings = HttpSettings(trust_forwarded_proto=True, trusted_proxy_ips=["10.0.0.5"])
+    assert settings.trusted_proxy_ips == ["10.0.0.5"]
+
+
+def test_run_http_never_trusts_the_direct_peer_for_forwarded_headers(monkeypatch: Any) -> None:
+    """The uvicorn config must not leave ``forwarded_allow_ips`` at its spoofable default.
+
+    ``uvicorn`` treats ``forwarded_allow_ips=None`` (or the unset default) as
+    "trust the direct peer". A client that can reach the port then rotates
+    ``X-Forwarded-For`` and evades the per-client rate limiter, because the
+    limiter keys on that header once proxy handling is on. This asserts the
+    constructed config trusts only the explicitly named proxy — and nobody at
+    all when forwarded trust is off.
+    """
+    import uvicorn
+
+    from openhands_connect.remote import run_http
+
+    # Each run records under its own key: reusing one dict entry would let mypy
+    # narrow the first ``is False`` assert into the second block and report it
+    # unreachable.
+    captured: dict[str, Any] = {}
+    label = {"name": "off"}
+
+    class _Recorder:
+        def __init__(self, config: Any) -> None:
+            captured[label["name"]] = config
+
+        def run(self) -> None:
+            return None
+
+    monkeypatch.setattr(uvicorn, "Server", _Recorder)
+
+    server = build_server(_service())
+
+    run_http(server, HttpSettings(host="127.0.0.1", port=8765))
+    label["name"] = "on"
+    run_http(
+        server,
+        HttpSettings(
+            host="127.0.0.1",
+            port=8765,
+            trust_forwarded_proto=True,
+            trusted_proxy_ips=["10.0.0.5", "10.0.0.6"],
+        ),
+    )
+
+    off = captured["off"]
+    assert off.proxy_headers is False
+    # "" means "trust no peer"; None would mean "trust the direct peer".
+    assert off.forwarded_allow_ips == ""
+
+    on = captured["on"]
+    assert on.proxy_headers is True
+    assert on.forwarded_allow_ips == "10.0.0.5,10.0.0.6"
+
+
+@pytest.mark.asyncio
+async def test_spoofed_forwarded_for_cannot_evade_the_rate_limiter() -> None:
+    """End-to-end: a rotating ``X-Forwarded-For`` must not reset the client's budget.
+
+    This serves the app with the *production* uvicorn config
+    (``build_uvicorn_config``) on a real socket. Before the fix, forwarded
+    headers were trusted from loopback by default, so a client reaching the port
+    sent a different ``X-Forwarded-For`` per request, the limiter keyed on each
+    spoofed value, and a 2/min budget never reached 429. After the fix the direct
+    peer's forwarded header is ignored, so the third request is refused
+    regardless of what it claims about its address.
+    """
+    import httpx2
+    import uvicorn
+
+    from openhands_connect.remote import build_uvicorn_config
+
+    settings = HttpSettings(host="127.0.0.1", port=_free_port(), rate_limit_per_minute=2)
+    auth, verifier = resolve_auth(settings, TOKEN)
+    server = build_server(_service(), auth=auth, token_verifier=verifier)
+    app = build_http_app(server, settings)
+
+    uvicorn_server = uvicorn.Server(build_uvicorn_config(app, settings, log_level="error"))
+    serve = asyncio.create_task(uvicorn_server.serve())
+    url = f"http://{settings.host}:{settings.port}{settings.mcp_path}"
+    try:
+        await _await_port(uvicorn_server, settings)
+        async with httpx2.AsyncClient(timeout=5.0) as client:
+            codes = []
+            for i in range(5):
+                response = await client.get(
+                    url, headers={**MCP_HEADERS, "X-Forwarded-For": f"10.0.0.{i}"}
+                )
+                codes.append(response.status_code)
+    finally:
+        uvicorn_server.should_exit = True
+        await serve
+
+    assert codes[:2] == [401, 401], codes
+    assert 429 in codes, f"rate limiter evaded by spoofed X-Forwarded-For: {codes}"
+
+
+def _free_port() -> int:
+    import socket
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        return int(sock.getsockname()[1])
+
+
+async def _await_port(server: Any, settings: HttpSettings, attempts: int = 100) -> None:
+    for _ in range(attempts):
+        if server.started:
+            return
+        await asyncio.sleep(0.05)
+    raise AssertionError(f"server never started on {settings.host}:{settings.port}")
 
 
 # --- Config integration ------------------------------------------------------

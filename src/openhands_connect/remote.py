@@ -39,7 +39,7 @@ from mcp.server.auth.provider import AccessToken
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
@@ -89,7 +89,15 @@ class HttpSettings(BaseModel):
     #: resource metadata advertised to clients points there instead of at this
     #: server, which has no authorization endpoints of its own.
     oauth_issuer_url: str | None = None
-    trust_forwarded_proto: bool = True
+    #: Honour ``X-Forwarded-Proto``/``X-Forwarded-For`` from a reverse proxy.
+    #: Off by default and, when on, honoured only from the addresses in
+    #: ``trusted_proxy_ips`` — see ``_effective_trusted_proxies`` for why an
+    #: unconditional trust is a rate-limit bypass rather than a convenience.
+    trust_forwarded_proto: bool = False
+    #: Peer addresses whose forwarded headers are believed. Required (non-empty)
+    #: when ``trust_forwarded_proto`` is on: with no explicit list there is no
+    #: way to tell a real proxy from a client reaching the port directly.
+    trusted_proxy_ips: list[str] = Field(default_factory=list)
     allowed_hosts: list[str] = Field(default_factory=list)
     allowed_origins: list[str] = Field(default_factory=list)
     max_request_body_bytes: int = Field(
@@ -144,6 +152,20 @@ class HttpSettings(BaseModel):
     def requires_auth(self) -> bool:
         """A credential is mandatory unless the listener is loopback-only."""
         return self.auth_token_env_var is not None or not is_loopback_host(self.host)
+
+    @model_validator(mode="after")
+    def _forwarded_trust_is_explicit(self) -> HttpSettings:
+        # Turning forwarded-header trust on without naming a proxy is the exact
+        # shape of the bypass: uvicorn would then believe X-Forwarded-For from
+        # any directly-connected client, and the rate limiter keys on the
+        # spoofable value. Refuse it at load time instead of failing open.
+        if self.trust_forwarded_proto and not self.trusted_proxy_ips:
+            raise ValueError(
+                "trust_forwarded_proto requires trusted_proxy_ips: forwarded headers "
+                "are only safe to honour from a named proxy address, otherwise a "
+                "direct client can spoof its address and evade the rate limiter"
+            )
+        return self
 
 
 class StaticTokenVerifier:
@@ -402,6 +424,39 @@ def build_http_app(server: MCPServer, settings: HttpSettings) -> Starlette:
     return app
 
 
+def build_uvicorn_config(
+    app: Any,
+    settings: HttpSettings,
+    *,
+    log_level: str = "info",
+) -> uvicorn.Config:
+    """The uvicorn config for ``app``, in one place so a test can drive the same one.
+
+    Split out of ``run_http`` because the forwarded-header settings are a
+    security control, not a deployment detail: a test that rebuilt the config
+    itself could drift from production and pass while production was spoofable.
+    """
+    # uvicorn's `forwarded_allow_ips=None` trusts the direct peer; an explicit
+    # list (or "" to trust nobody) is the only way to keep a directly-connected
+    # client from spoofing X-Forwarded-For into the rate-limit key.
+    trusted_proxies = ",".join(settings.trusted_proxy_ips) if settings.trust_forwarded_proto else ""
+    return uvicorn.Config(
+        app,
+        host=settings.host,
+        port=settings.port,
+        log_level=log_level,
+        timeout_keep_alive=settings.keep_alive_timeout_seconds,
+        # The transport is stateless HTTP; server-header and date disclosure is
+        # off because it only aids reconnaissance.
+        server_header=False,
+        date_header=False,
+        proxy_headers=settings.trust_forwarded_proto,
+        # Empty string, not None: None means "trust the direct peer", which is
+        # exactly the spoofing case this must exclude.
+        forwarded_allow_ips=trusted_proxies,
+    )
+
+
 def run_http(
     server: MCPServer,
     settings: HttpSettings,
@@ -415,23 +470,7 @@ def run_http(
     without a credential.
     """
     app = build_http_app(server, settings)
-    config = uvicorn.Config(
-        app,
-        host=settings.host,
-        port=settings.port,
-        log_level=log_level,
-        timeout_keep_alive=settings.keep_alive_timeout_seconds,
-        # The transport is stateless HTTP; server-header and date disclosure is
-        # off because it only aids reconnaissance.
-        server_header=False,
-        date_header=False,
-        proxy_headers=settings.trust_forwarded_proto,
-        # Forwarded headers are honoured only from a proxy that is itself
-        # local, so a client reaching the port directly cannot spoof its
-        # address into rate-limit keys or logs.
-        forwarded_allow_ips="127.0.0.1" if settings.trust_forwarded_proto else None,
-    )
-    uvicorn.Server(config).run()
+    uvicorn.Server(build_uvicorn_config(app, settings, log_level=log_level)).run()
 
 
 __all__ = [
@@ -444,5 +483,6 @@ __all__ = [
     "RateLimiter",
     "StaticTokenVerifier",
     "build_http_app",
+    "build_uvicorn_config",
     "run_http",
 ]
