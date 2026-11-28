@@ -167,8 +167,9 @@ Two behaviours are worth knowing before exposing it:
 
 Config equivalents live in the `server:` block of
 `examples/environments.example.yaml`; `--host`/`--port` override them. For a
-containerised deployment see `Dockerfile` and `docker-compose.example.yml`.
-Security rationale and the verification record are in
+containerised deployment see the [deployment guide](docs/DEPLOYMENT.md),
+`Dockerfile`, and `docker-compose.example.yml`. Security rationale and the
+verification record are in
 [docs/SECURITY.md](docs/SECURITY.md) and
 [ADR 0003](docs/adr/0003-remote-transport-and-auth.md).
 
@@ -293,7 +294,7 @@ Next: cloud/relay connectivity, additional providers, and an MCP client UI.
 ## Security
 No credentials in prompts, tool outputs, logs, or committed files. Environment selection is explicit; local and cloud permissions remain separate. Remote connectivity must use authenticated secure transport or relay. Higher-impact operations require explicit policy and approval.
 
-See [Project Charter](docs/PROJECT_CHARTER.md), [Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Security](docs/SECURITY.md), [Contributing](CONTRIBUTING.md), [ADR 0001](docs/adr/0001-mcp-as-client-interface.md), and [ADR 0002](docs/adr/0002-openhands-agent-server-api.md).
+See [Project Charter](docs/PROJECT_CHARTER.md), [Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Security](docs/SECURITY.md), [Deployment](docs/DEPLOYMENT.md), [ChatGPT integration](docs/CHATGPT-INTEGRATION.md), [Contributing](CONTRIBUTING.md), [ADR 0001](docs/adr/0001-mcp-as-client-interface.md), [ADR 0002](docs/adr/0002-openhands-agent-server-api.md), and [ADR 0003](docs/adr/0003-remote-transport-and-auth.md).
 
 ## Development
 

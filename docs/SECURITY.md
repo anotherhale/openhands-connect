@@ -82,7 +82,22 @@ Verified against the installed binary, not just in unit tests:
   This stops a hostile page from pointing a name it controls at the server and
   driving it from a browser that can reach loopback.
 - **Rate limiting.** Per-client, to bound the cost of an agent-starting
-  endpoint being hammered.
+  endpoint being hammered. The budget is keyed on the TCP peer address, *not* on
+  `X-Forwarded-For`, unless the operator explicitly opts into proxy trust (see
+  below) — otherwise a client that can reach the port would rotate the header
+  and reset its own budget.
+- **Forwarded headers are not trusted by default.** `X-Forwarded-Proto`,
+  `X-Forwarded-For`, and `X-Real-IP` are ignored unless
+  `trust_forwarded_proto: true` **and** `trusted_proxy_ips` names the proxy
+  address(es). Turning the flag on without naming a proxy is refused at load
+  time, because uvicorn's own "trust the direct peer" default is precisely the
+  spoofing case. This was a real bypass: with the old default, five requests
+  with a rotating `X-Forwarded-For` were all admitted under a 2/min limit.
+  A regression test now drives the production uvicorn config on a real socket
+  and asserts the third request is `429`.
+- A present `Origin` header that is not a configured origin is rejected
+  (`403`), so a browser page on another site cannot drive the server even if it
+  can reach the port. Non-browser clients send no `Origin` and are unaffected.
 - **A public URL must be `https`.** A plaintext `public_base_url` on a
   non-loopback host is refused, for the same reason a plaintext upstream is:
   the bearer token would cross the wire in clear text.
@@ -133,6 +148,8 @@ container rather than inferred:
 | Unauthenticated MCP call | `401` |
 | Wrong bearer token | `401` |
 | Foreign `Host` header (DNS rebinding) | `421 Misdirected Request` |
+| Foreign `Origin` header | `403`; same-origin and absent `Origin` accepted |
+| Spoofed `X-Forwarded-For` (rotating) | ignored by default; limiter still reaches `429` (real-socket test) |
 | 2 MB request body | `413` |
 | 125 requests against a 120/min budget | first 120 admitted, then `429` |
 | Graceful shutdown (`SIGTERM`) | lifespan teardown logged, `exit 0` |
@@ -156,7 +173,15 @@ and covered by mutation-checked tests:
 
 **Still unverified:** the image is not built in CI (the hosted workflow has no
 container build), so a specific digest is not reproducible from the repository;
-and no TLS-terminating ingress has been exercised in front of it.
+and no TLS-terminating ingress has been exercised in front of it. A *full task
+lifecycle through the container* against an Agent Server was also not possible
+in the validation environment: Docker Desktop on macOS does not route a container
+to the host's loopback, and the bridge correctly refuses plaintext `http` to any
+non-loopback host — so a container run with `base_url: http://host.docker.internal:18000`
+exits with the plaintext-to-remote refusal, which is the control working. The
+container was validated for MCP handshake, tool discovery, the `401` boundary,
+and environment listing; the full lifecycle was validated against the same
+server reached directly. A real deployment names an `https://` Agent Server.
 
 **Audit limitation, stated rather than papered over:** every audit event records
 `principal: "local"`. With a single shared bearer token there is no per-caller

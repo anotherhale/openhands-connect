@@ -151,13 +151,17 @@ It verifies: MCP `initialize`, tool discovery, `list_environments`,
 that the server answered), `create_task`, polling to a terminal state, log
 retrieval, and result retrieval — failing loudly if any step does not hold.
 
-Run against the container on this machine, it completed in ~48 s with real
-evidence rather than a transcript echo: `running -> completed`, 22 log entries,
-a 2035-character result, and an agent report naming the actual branch
-(`feat/remote-mcp-transport-and-deployment`) and commit (`2ddbafb`) of the
-repository it was pointed at. Those values were only knowable by running
-commands in the real workspace, so the result proves the round trip carried a
-real task rather than echoing a canned reply.
+Run against the container on this machine, it completed with real evidence
+rather than a transcript echo: `running -> completed`, 22 log entries, and an
+agent report naming the actual branch (`feat/remote-mcp-transport-and-deployment`)
+and commit (`73d1618`, "Close a forwarded-header rate-limit bypass in the HTTP
+transport") of the repository it was pointed against — plus an accurate note
+that the working tree had one modified file (`scripts/e2e_deployed.py`). Those
+values were only knowable by running commands in the real workspace, so the
+result proves the round trip carried a real task rather than echoing a canned
+reply. Each run writes a JSON evidence file (steps, task id, lifecycle states,
+timings) under `--evidence-dir` (or `OH_CONNECT_E2E_EVIDENCE_DIR`,
+default `.e2e-evidence`).
 
 The report text is agent output, so it is evidence that the task ran and that
 its answer came back through the bridge — not evidence that every sentence the
@@ -179,13 +183,16 @@ repository.
 - **Any tunnel product.** No Secure MCP Tunnel, ingress, or reverse proxy was
   run. What the container validates is the bridge side of the boundary, with
   the client reaching the container's published port directly.
-- **A cloud-hosted Agent Server.** The E2E used a local Agent Server on
-  `127.0.0.1`. Because Docker Desktop cannot route a container to the macOS
-  host's loopback, a loopback TCP relay inside the container's own network
-  namespace stood in for that hop during validation; it is test scaffolding and
-  is not part of the repository. A real remote deployment names an `https://`
-  Agent Server and needs no such relay — which is exactly why the bridge refuses
-  plaintext `http` to a non-loopback host in the first place.
+- **A cloud-hosted Agent Server.** The full task lifecycle was run with the
+  bridge on the same host as a local Agent Server on `127.0.0.1:18000` (same
+  network namespace, no relay). The container was validated separately for
+  MCP handshake, tool discovery, a `401` boundary, and environment listing, but
+  a *containerised* task run against the Agent Server was not possible here:
+  Docker Desktop on macOS does not route a container to the host's loopback
+  (`--network host` and `host.docker.internal` both fail), and the bridge
+  correctly refuses plaintext `http` to a non-loopback host — the very check
+  that prevents sending the credential in clear text. A real remote deployment
+  names an `https://` Agent Server and needs no such workaround.
 
 ## Tools exposed to a connector
 

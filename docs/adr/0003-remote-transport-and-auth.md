@@ -103,16 +103,25 @@ written down, not as a half-built feature.
   acceptable for multi-user access, which is what OAuth would fix.
 - Rate limiting is per-client in-process. It bounds one abusive caller and does
   not survive multiple replicas; a shared limiter is a deployment concern.
+- Trust in forwarded headers is opt-in and names its proxies. The original
+  implementation defaulted `trust_forwarded_proto` to true and pinned
+  `forwarded_allow_ips` to loopback, which made the rate limiter spoofable by
+  any client reaching the port. It now defaults off, and enabling it requires a
+  non-empty `trusted_proxy_ips`; `run_http` passes `""` (trust no peer) rather
+  than uvicorn's `None` default (trust the direct peer) when trust is off.
 - TLS termination is the operator's responsibility. A plaintext public URL is
   refused, but the bridge cannot verify the certificate chain a client used.
 
 ## Verification
 
-- `src/openhands_connect/tests/test_remote_transport.py` — 27 tests covering
-  auth enforcement, fail-closed startup, DNS-rebinding rejection, health
-  disclosure, rate limiting, and config validation. Each security control was
-  mutation-checked: the control was reverted and the corresponding test
-  confirmed to fail.
+- `src/openhands_connect/tests/test_remote_transport.py` — covers auth
+  enforcement, fail-closed startup, DNS-rebinding rejection, a hostile `Origin`
+  (`403`) with same-origin/absent accepted, health disclosure, rate limiting,
+  forwarded-header trust (off by default; enabling without named proxies is
+  refused; the production uvicorn config is asserted not to trust the direct
+  peer; a real-socket test proves a spoofed `X-Forwarded-For` cannot evade the
+  limiter), and config validation. Each security control was mutation-checked:
+  the control was reverted and the corresponding test confirmed to fail.
 - `src/openhands_connect/tests/test_remote_e2e.py` — opt-in live test that
   starts the app on a real socket, connects with the MCP SDK client, runs a task
   on a live Agent Server, and asserts the agent's file side effect exists.

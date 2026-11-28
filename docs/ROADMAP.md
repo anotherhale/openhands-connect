@@ -40,6 +40,12 @@ Delivered across PRs #4, #10, #11, #13 and #14.
   real task lifecycle against a live Agent Server through
   `scripts/e2e_deployed.py`. See the evidence table in
   [SECURITY.md](SECURITY.md).
+- [x] Forwarded-header trust is opt-in and names its proxies; the rate limiter
+  keys on the TCP peer, not a spoofable `X-Forwarded-For`, and a hostile
+  `Origin` is rejected. This closed a real rate-limit bypass (the old default
+  trusted `X-Forwarded-For` from loopback). A regression test drives the
+  production uvicorn config on a real socket. See
+  [ADR 0003](adr/0003-remote-transport-and-auth.md).
 - [ ] Secure relay/tunnel design and implementation if needed.
   Blocked on credentials that do not exist in the validation environment.
   Requirement analysis is complete and recorded in

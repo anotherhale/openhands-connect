@@ -85,4 +85,11 @@ environments:
 #     - bridge.example.com
 #   allowed_origins:
 #     - https://bridge.example.com
+#   # Forwarded-header trust is OFF by default and should stay off unless a
+#   # reverse proxy you control fronts this server. Turning it on REQUIRES a
+#   # non-empty trusted_proxy_ips list (the proxy's address); without it the
+#   # config is refused, because trusting X-Forwarded-For from an unnamed peer
+#   # lets a direct client spoof its address and reset its rate-limit budget.
+#   trust_forwarded_proto: false
+#   trusted_proxy_ips: []
 

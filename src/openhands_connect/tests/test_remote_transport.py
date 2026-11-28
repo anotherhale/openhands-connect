@@ -508,3 +508,34 @@ def test_unknown_server_key_is_rejected(tmp_path: Any) -> None:
     path = _write_config(tmp_path, "server:\n  publc_base_url: https://x.example\n")
     with pytest.raises(ConfigurationError, match="server"):
         load_config(path, env={"OH_TEST_API_KEY": "k"})
+
+
+def test_forwarded_trust_setting_survives_the_config_load_path(tmp_path: Any) -> None:
+    """The operator reaches this control through YAML, so test that path, not the model alone.
+
+    A model-level test would still pass if the loader dropped or renamed the
+    fields. This asserts the three outcomes an operator can hit: trust-on
+    without proxies is refused, trust-on with a proxy is accepted and carried
+    through, and the unset default is off.
+    """
+    bad = _write_config(tmp_path, "server:\n  host: 127.0.0.1\n  trust_forwarded_proto: true\n")
+    with pytest.raises(ConfigurationError, match="trusted_proxy_ips"):
+        load_config(bad, env={"OH_TEST_API_KEY": "k"})
+
+    good = _write_config(
+        tmp_path,
+        (
+            "server:\n  host: 127.0.0.1\n  trust_forwarded_proto: true\n"
+            "  trusted_proxy_ips: ['10.0.0.5']\n"
+        ),
+    )
+    loaded = load_config(good, env={"OH_TEST_API_KEY": "k"})
+    assert loaded.http is not None
+    assert loaded.http.trust_forwarded_proto is True
+    assert loaded.http.trusted_proxy_ips == ["10.0.0.5"]
+
+    default = load_config(
+        _write_config(tmp_path, "server:\n  host: 127.0.0.1\n"), env={"OH_TEST_API_KEY": "k"}
+    )
+    assert default.http is not None
+    assert default.http.trust_forwarded_proto is False
