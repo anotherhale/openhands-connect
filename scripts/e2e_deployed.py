@@ -71,6 +71,7 @@ import json
 import os
 import pathlib
 import secrets
+import socket
 import sys
 import time
 import urllib.parse as up
@@ -107,6 +108,30 @@ READ_ONLY_PROMPT = (
 def _origin(url: str) -> str:
     parsed = up.urlparse(url)
     return f"{parsed.scheme}://{parsed.netloc}"
+
+
+def _install_resolve_override(spec: str) -> None:
+    """Pin HOST:PORT to a specific IP for this process (curl's --resolve).
+
+    Needed to prove *public* reachability from a host that also sits on the
+    tailnet: the system resolver prefers the tailnet address, so a plain request
+    never leaves the tunnel. Pinning to the public ingress IP forces the traffic
+    over the internet while keeping the real hostname for TLS SNI and Host
+    validation.
+    """
+    try:
+        host, port_s, ip = spec.rsplit(":", 2)
+        port = int(port_s)
+    except ValueError:
+        raise SystemExit(f"--resolve must be HOST:PORT:IP, got {spec!r}") from None
+    real = socket.getaddrinfo
+
+    def pinned(h, p, *a, **k):
+        if h in (host, host + ".") and (p in (port, str(port))):
+            return real(ip, p, *a, **k)
+        return real(h, p, *a, **k)
+
+    socket.getaddrinfo = pinned
 
 
 def _pkce() -> tuple[str, str]:
@@ -453,7 +478,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--environment", default=None, help="explicit environment id (required)")
     parser.add_argument("--workspace", default=None, help="workspace path the task inspects")
     parser.add_argument("--timeout", type=float, default=None, help="task timeout in seconds")
+    parser.add_argument(
+        "--resolve",
+        default=None,
+        metavar="HOST:PORT:IP",
+        help="pin HOST:PORT to IP for this run (prove public reachability from a "
+        "tailnet host); keeps the hostname for TLS SNI and Host validation",
+    )
     parsed = parser.parse_args(argv)
+
+    if parsed.resolve:
+        _install_resolve_override(parsed.resolve)
 
     url = parsed.url or os.environ.get("OH_CONNECT_E2E_URL", DEFAULT_URL)
     auth_mode = (parsed.auth or os.environ.get("OH_CONNECT_E2E_AUTH", "bearer")).lower()

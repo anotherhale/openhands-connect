@@ -40,3 +40,6 @@ config/*.yaml
 
 # Agent workspace memory (local only)
 .openhands/
+
+# Deployed-E2E evidence written by scripts/e2e_deployed.py (local only)
+.e2e-evidence/
