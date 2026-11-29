@@ -8,9 +8,16 @@
 #
 # Generate the bearer token with:  python -c 'import secrets;print(secrets.token_urlsafe(32))'
 #
+# For a ChatGPT connector, use OAuth mode instead of the bearer token: set
+# `oauth_enabled: true` and `oauth_pairing_code_env_var: OH_CONNECT_PAIRING_CODE`
+# in the mounted config, and export OH_CONNECT_PAIRING_CODE on the host instead
+# of OH_CONNECT_HTTP_TOKEN below. The bridge then serves its own OAuth 2.1
+# authorization server. See docs/CHATGPT-INTEGRATION.md and ADR 0004. Bearer and
+# OAuth are mutually exclusive; keep OH_CONNECT_HTTP_TOKEN unused in OAuth mode.
+#
 # Publish the port only to localhost. Exposing it needs a TLS-terminating
 # ingress or OpenAI's Secure MCP Tunnel; publishing 8765 to 0.0.0.0 across the
-# internet sends bearer tokens in clear text.
+# internet sends credentials in clear text.
 
 services:
   openhands-connect:

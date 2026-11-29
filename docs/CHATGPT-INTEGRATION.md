@@ -1,10 +1,11 @@
 # Connecting ChatGPT to OpenHands Connect
 
 This document records what ChatGPT's Model Context Protocol (MCP) connector
-actually requires, what this bridge provides, and the gap between them. It is
-written from verified sources rather than expectation, because the gap is the
-most important part: **a static bearer token is not one of ChatGPT's supported
-connector authentication modes.**
+actually requires, what this bridge provides, and the remaining gap between
+them. It is written from verified sources rather than expectation. The
+authentication gap is now closed — the bridge is its own OAuth 2.1
+authorization server — and the only remaining unverified hop is OpenAI's own
+network reaching a public HTTPS endpoint you provide.
 
 ## Short version
 
@@ -13,14 +14,24 @@ connector authentication modes.**
 | Transport ChatGPT speaks | Streamable HTTP |
 | Path expected | `/mcp` (configurable here; default matches) |
 | Auth modes ChatGPT offers | OAuth, no authentication, or "OAuth or no authentication" |
-| Static bearer token supported? | **No** |
+| Static bearer token supported? | **No** — but the bridge can *be* the OAuth server |
 | Can ChatGPT reach a private network? | **No** — it calls from OpenAI's infrastructure |
 | What bridges that gap | OpenAI Secure MCP Tunnel, or your own public HTTPS ingress |
 
-This bridge implements Streamable HTTP with a bearer token. That is the correct
-choice for IDE clients, MCP Inspector, and anything you control. It is *not*
-sufficient on its own for ChatGPT, and pretending otherwise would be the
-capability-invention this project's charter forbids.
+This bridge implements Streamable HTTP with two mutually exclusive credential
+modes:
+
+- **Bearer** (`server.auth_token_env_var`) — a shared token, ideal for IDE
+  clients, MCP Inspector, and anything you control. ChatGPT's connector UI has
+  no field for it, so bearer alone cannot connect ChatGPT.
+- **OAuth** (`server.oauth_enabled`) — the bridge is its own OAuth 2.1
+  authorization server. **This is the mode ChatGPT uses.** It is implemented,
+  unit-tested, and verified live end to end; see below for exactly what was
+  verified and what still needs a public HTTPS endpoint you provide.
+
+Either way, ChatGPT reaches the bridge over the public internet, so you still
+need a reachable HTTPS endpoint or an OpenAI Secure MCP Tunnel. OAuth solves the
+*authentication* half; reachability is separate.
 
 ## What ChatGPT requires
 
@@ -83,40 +94,80 @@ Steps, once the credentials exist:
 4. Verify with a read-only tool call (`list_environments`) before enabling any
    execution operation.
 
-### Option 2 — Public HTTPS ingress with OAuth
+### Option 2 — OAuth over public HTTPS (implemented)
 
-Terminate TLS in front of the bridge and expose an OAuth 2.1 authorization
-server on the `/mcp` path. This bridge does not currently do that, but the MCP
-Python SDK it is built on ships the building blocks, which makes this a
-bounded piece of work rather than a rewrite:
+The bridge is a self-contained OAuth 2.1 authorization server. ChatGPT registers
+itself dynamically, runs an authorization-code + PKCE grant, and calls `/mcp`
+with the access token it receives. No pre-shared secret is needed.
 
-- `mcp.server.auth.routes.create_auth_routes(provider, issuer_url, ...)` builds
-  the authorization, token, registration, and revocation routes.
-- `mcp.server.auth.provider.OAuthAuthorizationServerProvider` is the protocol
-  to implement: `authorize`, `load_authorization_code`,
-  `exchange_authorization_code`, `load_refresh_token`, `exchange_refresh_token`,
-  `load_access_token`, `get_client`, `register_client`, `revoke_token`.
+**Enable it** in the `server:` block of your config (see
+`examples/environments.example.yaml`):
 
-The work that remains is not mostly protocol plumbing — it is the parts the SDK
-deliberately leaves to the integrator:
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8765
+  mcp_path: /mcp
+  public_base_url: https://bridge.example.com   # required; must be HTTPS off-loopback
+  oauth_enabled: true
+  oauth_pairing_code_env_var: OH_CONNECT_PAIRING_CODE   # required in OAuth mode
+  rate_limit_per_minute: 120
+```
 
-1. **A token store.** Clients, authorization codes, access tokens, and refresh
-   tokens must persist (and rotate) with expiry.
-2. **A consent decision.** `authorize` is where a human is asked to approve the
-   client. This bridge has no user identity or session concept, so a naive
-   implementation auto-approves — which is equivalent to no authentication
-   while looking like OAuth. That is a security decision, not a shortcut, and it
-   needs an explicit gate (a pre-registered client list, or an operator-issued
-   pairing code) before it is exposed.
-3. **Reachability.** Still required: a public HTTPS endpoint. OAuth does not
-   solve it, and it is the harder of the two problems in this environment.
+Then export the pairing code — a short secret *you* hold, never sent to ChatGPT
+— and start the bridge:
+
+```bash
+export OH_CONNECT_PAIRING_CODE="$(python -c 'import secrets;print(secrets.token_urlsafe(24))')"
+openhands-connect --transport http
+```
+
+`oauth_enabled` refuses to start unless `public_base_url` is set and
+`oauth_pairing_code_env_var` names a variable that holds a non-empty code. Bearer
+and OAuth are mutually exclusive: if `oauth_enabled` is true the bearer
+`auth_token_env_var` is not used.
+
+**What the bridge serves in OAuth mode:**
+
+| Endpoint | Purpose |
+| --- | --- |
+| `GET /.well-known/oauth-authorization-server` | RFC 8414 metadata (issuer, endpoints, `S256`) |
+| `GET /.well-known/oauth-protected-resource/mcp` | RFC 9728 metadata (resource, authorization server) |
+| `POST /register` | Dynamic client registration; public (`none`) clients accepted |
+| `GET /authorize` | Serves the operator consent form; **never** auto-approves |
+| `POST /__connect/consent` | Validates the pairing code, then resumes `/authorize` |
+| `POST /token` | Authorization-code and rotating refresh-token grants |
+| `POST /revoke` | Token revocation |
+
+**Connect from ChatGPT:**
+
+1. Deploy behind HTTPS (a reverse proxy in front of the loopback bind, or a
+   tunnel — see Option 1). `public_base_url` must equal the URL ChatGPT dials.
+2. In ChatGPT, add a custom connector with the URL
+   `https://bridge.example.com/mcp` and authentication **OAuth**.
+3. ChatGPT fetches the metadata, registers a client, and opens the consent page.
+4. When the consent page asks for a pairing code, paste the value of
+   `OH_CONNECT_PAIRING_CODE`. Approval is single-use and short-lived.
+5. ChatGPT exchanges the code for a token and calls the read-only tools first
+   (`list_environments`, `check_environment`). Grant execution operations only
+   on environments where an agent should actually act.
+
+The consent step is the security boundary. Approval is decided inside the
+provider (`ConsentOAuthProvider.authorize`), not only in the form handler, so an
+attacker who reaches `/authorize` directly gets an error, not a token. An access
+token is bound to one resource (`public_base_url` + `mcp_path`) and refresh
+tokens rotate on every use; replaying a used code or refresh token fails.
+
+Reachability is still required: OAuth does not make a loopback bind reachable
+from OpenAI's cloud. Provide an HTTPS ingress or a tunnel.
 
 ## What this bridge provides (verified)
 
-Implemented and covered by tests in `src/openhands_connect/remote.py` and
-`src/openhands_connect/tests/test_remote_transport.py`, and — for the first six
-bullets below — re-checked against a **running container** rather than only
-in-process (see `docs/SECURITY.md` for the evidence table):
+Implemented and covered by tests in `src/openhands_connect/remote.py`,
+`src/openhands_connect/oauth.py`, `src/openhands_connect/tests/test_remote_transport.py`
+and `src/openhands_connect/tests/test_oauth_authorization_server.py`, and — for
+the transport bullets — re-checked against a **running server on a real socket**
+rather than only in-process (see `docs/SECURITY.md` for the evidence table):
 
 - Streamable HTTP transport on a configurable path, `/mcp` by default.
 - Bearer-token authentication with a constant-time comparison, and a minimum
@@ -132,36 +183,67 @@ in-process (see `docs/SECURITY.md` for the evidence table):
 - Per-client rate limiting. Verified live: a 120/min budget admits 120 and then
   returns `429`.
 - A refusal to accept a plaintext `http` public base URL for a non-loopback
-  host, because the bearer token would cross the wire in clear text.
+  host, because the credential would cross the wire in clear text.
+- **OAuth 2.1 authorization-server mode** (`oauth_enabled`): RFC 8414 and RFC 9728
+  discovery, dynamic registration for public clients, PKCE S256, rotating refresh
+  tokens, revocation, and a consent gate decided inside the provider on an
+  operator pairing code. The 401 from `/mcp` carries a `resource_metadata=` hint.
+  Verified live: the full discovery → registration → consent → token flow, then a
+  real task through the resulting access token (task `3f60404c`,
+  `running -> completed`).
 
 ## What was verified end to end (and how to repeat it)
 
 `scripts/e2e_deployed.py` drives a **deployed** endpoint over Streamable HTTP —
-not an in-process app — and runs the whole mission workflow:
+not an in-process app — and runs the whole mission workflow. It supports both
+credential modes.
+
+Bearer mode:
 
 ```bash
-OH_CONNECT_E2E_URL=https://bridge.example.com/mcp \
-OH_CONNECT_E2E_TOKEN=... \
-OH_CONNECT_E2E_ENVIRONMENT=staging \
-uv run python scripts/e2e_deployed.py
+uv run python scripts/e2e_deployed.py \
+  --url https://bridge.example.com/mcp \
+  --token "$OH_CONNECT_E2E_TOKEN" \
+  --environment staging
 ```
 
-It verifies: MCP `initialize`, tool discovery, `list_environments`,
+OAuth mode — the exact flow a ChatGPT connector performs:
+
+```bash
+uv run python scripts/e2e_deployed.py \
+  --auth oauth \
+  --url https://bridge.example.com/mcp \
+  --pairing-code "$OH_CONNECT_PAIRING_CODE" \
+  --environment staging
+```
+
+In OAuth mode the script does not shortcut to a shared token. It fetches the
+protected-resource metadata, follows it to the authorization server, registers a
+public client, drives the consent form with the pairing code, exchanges the
+authorization code (with a real PKCE verifier), and uses the resulting access
+token for every MCP call. A pass therefore exercises every hop ChatGPT depends
+on up to (but not including) OpenAI's own network.
+
+Both modes then verify: MCP `initialize`, tool discovery, `list_environments`,
 `check_environment` (including that the credential is *accepted*, not merely
 that the server answered), `create_task`, polling to a terminal state, log
 retrieval, and result retrieval — failing loudly if any step does not hold.
 
-Run against the container on this machine, it completed with real evidence
-rather than a transcript echo: `running -> completed`, 22 log entries, and an
-agent report naming the actual branch (`feat/remote-mcp-transport-and-deployment`)
-and commit (`73d1618`, "Close a forwarded-header rate-limit bypass in the HTTP
-transport") of the repository it was pointed against — plus an accurate note
-that the working tree had one modified file (`scripts/e2e_deployed.py`). Those
-values were only knowable by running commands in the real workspace, so the
-result proves the round trip carried a real task rather than echoing a canned
+Run against a local deployment on this machine (bridge on `127.0.0.1:8790`,
+a live Agent Server on `127.0.0.1:18000`), both modes completed with real
+evidence:
+
+- **OAuth**: `https://chatgpt.com`-style flow, `token_type=Bearer`,
+  `expires_in=3600`, refresh token issued; task `3f60404c` went
+  `running -> completed`, 25 log entries.
+- **Bearer**: task `001e842b` went `running -> completed`, 24 log entries.
+
+In both cases the agent's report named the actual branch (`main`), commit
+(`0382c75`), and the real working-tree state of the repository it was pointed
+against, so the round trip carried a real task rather than echoing a canned
 reply. Each run writes a JSON evidence file (steps, task id, lifecycle states,
-timings) under `--evidence-dir` (or `OH_CONNECT_E2E_EVIDENCE_DIR`,
-default `.e2e-evidence`).
+timings, and — in OAuth mode — the issuer, resource, and client id) under
+`--evidence-dir` (or `OH_CONNECT_E2E_EVIDENCE_DIR`, default `.e2e-evidence`).
 
 The report text is agent output, so it is evidence that the task ran and that
 its answer came back through the bridge — not evidence that every sentence the
@@ -170,29 +252,28 @@ repository.
 
 ## What is deliberately not claimed
 
-- **A live ChatGPT connection.** It needs tunnel credentials that are not
-  available in this environment. Everything up to the tunnel boundary is
-  verified; the tunnel hop is not.
-- **OAuth.** No authorization server is wired up here. The SDK provides the
-  route builders and the provider protocol, so it is a bounded addition, but
-  nothing about an OAuth flow has been exercised. Bearer is what is implemented
-  and tested; the two are not interchangeable from ChatGPT's point of view.
-- **That bearer mode is useless.** It is the right control for IDE and CLI
-  clients, and it remains meaningful behind a tunnel as a second layer. It is
-  simply not what ChatGPT's connector UI can be configured with.
-- **Any tunnel product.** No Secure MCP Tunnel, ingress, or reverse proxy was
-  run. What the container validates is the bridge side of the boundary, with
-  the client reaching the container's published port directly.
+- **A live connection from ChatGPT's own infrastructure.** It needs a public
+  HTTPS endpoint or OpenAI Secure MCP Tunnel credentials (`tunnel_id` and
+  `CONTROL_PLANE_API_KEY`) that are not available in this validation
+  environment. The OAuth flow that ChatGPT performs is verified here against a
+  local deployment using an automated client that follows the identical
+  discovery, registration, consent, and token steps; the final hop from OpenAI's
+  servers to your public endpoint is the part not exercised.
+- **A public HTTPS ingress or tunnel.** None was run. The bridge serves OAuth
+  over a loopback bind here; a real ChatGPT deployment terminates TLS at an
+  ingress you control and sets `public_base_url` to that HTTPS host. The bridge
+  refuses a plaintext non-loopback `public_base_url`, which is the check that
+  keeps a bearer token from crossing the wire in clear text.
+- **That bearer mode is useless.** It remains the right control for IDE and CLI
+  clients, and a meaningful second layer behind a tunnel. It is simply not what
+  ChatGPT's connector UI can be configured with.
 - **A cloud-hosted Agent Server.** The full task lifecycle was run with the
   bridge on the same host as a local Agent Server on `127.0.0.1:18000` (same
-  network namespace, no relay). The container was validated separately for
-  MCP handshake, tool discovery, a `401` boundary, and environment listing, but
-  a *containerised* task run against the Agent Server was not possible here:
-  Docker Desktop on macOS does not route a container to the host's loopback
-  (`--network host` and `host.docker.internal` both fail), and the bridge
-  correctly refuses plaintext `http` to a non-loopback host — the very check
-  that prevents sending the credential in clear text. A real remote deployment
-  names an `https://` Agent Server and needs no such workaround.
+  network namespace, no relay), in both bearer and OAuth modes. A *containerised*
+  bridge calling the host's Agent Server was not validated here: Docker Desktop
+  on macOS does not route a container to the host's loopback, and the bridge
+  correctly refuses plaintext `http` to a non-loopback host. A real remote
+  deployment names an `https://` Agent Server and needs no such workaround.
 
 ## Tools exposed to a connector
 
@@ -212,7 +293,9 @@ resumed by sending a new message. It reports `cancelled=false` for that reason.
 
 ## Verifying a deployment without ChatGPT
 
-Before pointing any client at a new deployment, confirm the boundary holds:
+Before pointing any client at a new deployment, confirm the boundary holds.
+
+Bearer mode:
 
 ```bash
 # Liveness, no credential needed.
@@ -228,7 +311,30 @@ curl -s -o /dev/null -w '%{http_code}\n' -X POST http://127.0.0.1:8765/mcp \
 # (see src/openhands_connect/tests/test_remote_e2e.py for a full lifecycle)
 ```
 
-The end-to-end test in `test_remote_e2e.py` is the reference: it starts this
-app on a real socket, connects with the MCP SDK client, runs a task on a live
-Agent Server, and asserts that the agent's side effect (a file it was told to
-create) actually exists. A status of "completed" with no file fails the test.
+OAuth mode — the discovery documents a connector reads, then the 401 that must
+carry the resource-metadata hint:
+
+```bash
+BASE=http://127.0.0.1:8765
+curl -s "$BASE/.well-known/oauth-authorization-server" | python -m json.tool
+curl -s "$BASE/.well-known/oauth-protected-resource/mcp" | python -m json.tool
+
+# Must be 401 and must include resource_metadata= in WWW-Authenticate.
+curl -s -D - -o /dev/null -X POST "$BASE/mcp" \
+  -H 'Content-Type: application/json' \
+  -H 'Accept: application/json, text/event-stream' \
+  -d '{}' | grep -i 'www-authenticate'
+
+# Must show the consent form, never redirect with a code.
+curl -s "$BASE/authorize?response_type=code&client_id=x&redirect_uri=https://example.com/cb" \
+  | grep -i 'pairing code'
+```
+
+Then `scripts/e2e_deployed.py` (above) drives the full flow plus a real task.
+
+The end-to-end test in `test_remote_e2e.py` is the in-repo reference: it starts
+this app on a real socket, connects with the MCP SDK client, runs a task on a
+live Agent Server, and asserts that the agent's side effect (a file it was told
+to create) actually exists. A status of "completed" with no file fails the test.
+`test_oauth_authorization_server.py` covers the OAuth surface in-process without
+a network or an Agent Server.

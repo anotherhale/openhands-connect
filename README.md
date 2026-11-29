@@ -13,8 +13,9 @@ OpenHands Connect bridges conversational AI clients to OpenHands execution envir
 A local MCP server that connects to **one explicitly configured** OpenHands
 Agent Server, reports connectivity, submits a task, and exposes task status,
 bounded logs, follow-up messages, and stop. It speaks stdio for a client that
-spawns it, and Streamable HTTP for a networked client that presents a bearer
-token.
+spawns it, and Streamable HTTP for a networked client. The HTTP transport can
+authenticate with a **bearer token** or act as its own **OAuth 2.1 authorization
+server** — the latter is what a ChatGPT connector uses.
 
 | MCP tool | Effect |
 |---|---|
@@ -159,11 +160,13 @@ Two behaviours are worth knowing before exposing it:
 - **A non-loopback bind without a token is refused at startup.** A reachable
   endpoint here can start agents, so it fails closed rather than warning.
   Configuring the token also enforces it on loopback.
-- **ChatGPT cannot use this endpoint directly.** Its custom connectors accept
+- **ChatGPT needs OAuth, not a bearer token.** Its custom connectors accept
   OAuth or no authentication, never a static token, and it cannot reach a
-  loopback or SSH-forwarded address. See
-  [docs/CHATGPT-INTEGRATION.md](docs/CHATGPT-INTEGRATION.md) for the tunnel and
-  OAuth options and exactly what is verified.
+  loopback or SSH-forwarded address. Set `server.oauth_enabled: true` to make the
+  bridge its own OAuth 2.1 authorization server (verified live end to end), then
+  front it with a public HTTPS endpoint or OpenAI's Secure MCP Tunnel. See
+  [docs/CHATGPT-INTEGRATION.md](docs/CHATGPT-INTEGRATION.md) for the exact
+  configuration and precisely what is verified.
 
 Config equivalents live in the `server:` block of
 `examples/environments.example.yaml`; `--host`/`--port` override them. For a
@@ -208,11 +211,13 @@ A local Agent Server authenticates with the `X-Session-API-Key` header, not
   own direction.
 - **Remote environments are supported over HTTPS, and the bridge can serve
   remote clients over Streamable HTTP.** `https://` targets work directly, and
-  `--transport http` exposes this server over the network with a bearer token.
+  `--transport http` exposes this server over the network, authenticated either
+  by a bearer token or by OAuth 2.1 authorization-server mode (`oauth_enabled`).
   What is still absent is a relay or tunnel to reach an Agent Server that is not
-  network-addressable from the *bridge*, and a hosted credential broker. There is
-  also no failover: if a remote is down the call fails, it never retries against
-  another environment.
+  network-addressable from the *bridge* — and a public HTTPS ingress or tunnel to
+  make the bridge itself reachable by ChatGPT. There is also no hosted
+  credential broker and no failover: if a remote is down the call fails, it never
+  retries against another environment.
 - Single provider (`openhands`). The adapter boundary exists so others can be
   added.
 - **Agent profiles are referenced by name or ID, but cannot be listed.** There is
@@ -294,7 +299,7 @@ Next: cloud/relay connectivity, additional providers, and an MCP client UI.
 ## Security
 No credentials in prompts, tool outputs, logs, or committed files. Environment selection is explicit; local and cloud permissions remain separate. Remote connectivity must use authenticated secure transport or relay. Higher-impact operations require explicit policy and approval.
 
-See [Project Charter](docs/PROJECT_CHARTER.md), [Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Security](docs/SECURITY.md), [Deployment](docs/DEPLOYMENT.md), [ChatGPT integration](docs/CHATGPT-INTEGRATION.md), [Contributing](CONTRIBUTING.md), [ADR 0001](docs/adr/0001-mcp-as-client-interface.md), [ADR 0002](docs/adr/0002-openhands-agent-server-api.md), and [ADR 0003](docs/adr/0003-remote-transport-and-auth.md).
+See [Project Charter](docs/PROJECT_CHARTER.md), [Architecture](docs/ARCHITECTURE.md), [Roadmap](docs/ROADMAP.md), [Security](docs/SECURITY.md), [Deployment](docs/DEPLOYMENT.md), [ChatGPT integration](docs/CHATGPT-INTEGRATION.md), [Contributing](CONTRIBUTING.md), [ADR 0001](docs/adr/0001-mcp-as-client-interface.md), [ADR 0002](docs/adr/0002-openhands-agent-server-api.md), [ADR 0003](docs/adr/0003-remote-transport-and-auth.md), and [ADR 0004](docs/adr/0004-oauth-authorization-server.md).
 
 ## Development
 

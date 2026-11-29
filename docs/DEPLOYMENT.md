@@ -146,21 +146,48 @@ shell history or the process list.
 
 ChatGPT (and other hosted clients) cannot reach loopback, a LAN address, or an
 SSH forward, and their connector UI accepts OAuth or no auth — not a static
-bearer token. Two topologies are viable; neither is provisioned in the
-validation environment, so **no tunnel is claimed as verified** here.
+bearer token. Two topologies are viable. The OAuth half is implemented and
+verified locally; the reachability half (a tunnel or a public ingress) is not
+provisioned in the validation environment, so **no tunnel is claimed as
+verified** here.
 
 1. **OpenAI Secure MCP Tunnel (recommended).** OpenAI runs the public endpoint
    and the tunnel client; you supply a `tunnel_id` and a
    `CONTROL_PLANE_API_KEY`. This keeps the Agent Server private and avoids a
    public ingress. Blocked on those credentials.
-2. **Public HTTPS ingress with OAuth.** Terminate TLS and run an OAuth
-   authorization server. The MCP SDK supplies `create_auth_routes` and the
-   `OAuthAuthorizationServerProvider` protocol, but a production flow needs a
-   consent design — an auto-approving `authorize` is authentication theatre, not
-   security — so this is a bounded addition, not a finished control.
+2. **Public HTTPS ingress with OAuth.** Terminate TLS and let the bridge be the
+   OAuth 2.1 authorization server. **This is implemented** (`server.oauth_enabled`,
+   see below). It serves RFC 8414/9728 metadata, dynamic registration, PKCE, and
+   a consent gate on an operator pairing code; verified live end to end against a
+   local Agent Server. What remains unverified is only OpenAI's network reaching
+   your public HTTPS host — none is provisioned here.
 
-Full comparison and the exact remaining work are in
+Full comparison and the exact verified/unverified split are in
 [CHATGPT-INTEGRATION.md](CHATGPT-INTEGRATION.md).
+
+### Enabling OAuth mode
+
+```yaml
+server:
+  host: 127.0.0.1
+  port: 8765
+  public_base_url: https://bridge.example.com   # required, HTTPS off-loopback
+  oauth_enabled: true
+  oauth_pairing_code_env_var: OH_CONNECT_PAIRING_CODE
+```
+
+```bash
+export OH_CONNECT_PAIRING_CODE="$(python -c 'import secrets;print(secrets.token_urlsafe(24))')"
+openhands-connect --transport http
+```
+
+Then add a ChatGPT custom connector at `https://bridge.example.com/mcp` with
+authentication **OAuth**. During the consent step ChatGPT's browser flow asks
+for the pairing code; paste `OH_CONNECT_PAIRING_CODE`. OAuth mode replaces the
+bearer token (they are mutually exclusive); a reverse proxy you control must
+terminate TLS and reach the loopback bind. Verify the boundary with
+`curl "$BASE/.well-known/oauth-authorization-server"` and
+`scripts/e2e_deployed.py --auth oauth` before pointing ChatGPT at it.
 
 ## Operational requirements
 

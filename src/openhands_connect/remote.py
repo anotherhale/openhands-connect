@@ -35,7 +35,7 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import uvicorn
-from mcp.server.auth.provider import AccessToken
+from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 from mcp.server.transport_security import TransportSecuritySettings
@@ -47,6 +47,7 @@ from starlette.types import ASGIApp, Receive, Scope, Send
 
 from openhands_connect.domain.errors import ConfigurationError
 from openhands_connect.domain.models import is_loopback_host
+from openhands_connect.oauth import ConsentMiddleware, ConsentOAuthProvider
 
 LOGGER = logging.getLogger(__name__)
 
@@ -89,6 +90,20 @@ class HttpSettings(BaseModel):
     #: resource metadata advertised to clients points there instead of at this
     #: server, which has no authorization endpoints of its own.
     oauth_issuer_url: str | None = None
+    #: Serve a self-contained OAuth 2.1 authorization server on this bridge so
+    #: an MCP client that only speaks OAuth (ChatGPT) can connect without a
+    #: tunnel account. When on, ``mcp_path`` is protected by issued access
+    #: tokens instead of a static bearer token, and ``auth_token_env_var`` is
+    #: ignored. Enabling it requires ``public_base_url`` (an absolute URL the
+    #: client can reach) and an operator pairing code at startup.
+    oauth_enabled: bool = False
+    #: Name of the env var holding the operator pairing code that approves a
+    #: client at the consent step. Read at startup; the value is never stored on
+    #: this model. Required when ``oauth_enabled`` is true.
+    oauth_pairing_code_env_var: str | None = None
+    #: Access-token lifetime in seconds. Short so a leaked token has a small
+    #: window; the client refreshes transparently.
+    oauth_access_token_ttl_seconds: int = Field(default=3600, ge=60, le=86400)
     #: Honour ``X-Forwarded-Proto``/``X-Forwarded-For`` from a reverse proxy.
     #: Off by default and, when on, honoured only from the addresses in
     #: ``trusted_proxy_ips`` — see ``_effective_trusted_proxies`` for why an
@@ -167,15 +182,34 @@ class HttpSettings(BaseModel):
             )
         return self
 
+    @model_validator(mode="after")
+    def _oauth_is_self_consistent(self) -> HttpSettings:
+        if not self.oauth_enabled:
+            return self
+        # An OAuth server advertises absolute endpoint URLs in its metadata; a
+        # relative issuer would make ChatGPT fail discovery. Require the public
+        # base URL up front rather than discovering it at the first redirect.
+        if not self.public_base_url:
+            raise ValueError(
+                "oauth_enabled requires public_base_url: the authorization server "
+                "advertises absolute endpoints its clients must be able to reach"
+            )
+        if not self.oauth_pairing_code_env_var:
+            raise ValueError(
+                "oauth_enabled requires oauth_pairing_code_env_var: without a consent "
+                "secret any client that reaches /authorize could obtain a token"
+            )
+        return self
+
 
 class StaticTokenVerifier:
     """Bearer verifier for a single operator-provisioned token.
 
     This is the minimum robust mechanism for a first release: one token, one
-    deployment, rotated by restarting with a new value. Anything richer (OAuth
-    authorization server, per-user identity) is a larger surface than a bridge
-    that launches agents needs on day one, and ``oauth_issuer_url`` lets an
-    operator delegate that to their existing identity provider instead.
+    deployment, rotated by restarting with a new value. Clients that can hold a
+    static credential (IDE, CLI, Inspector) use this. A cloud client that cannot
+    — ChatGPT's connectors accept only OAuth — uses the OAuth mode in
+    ``openhands_connect.oauth`` instead; the two modes are mutually exclusive.
     """
 
     def __init__(self, token: str) -> None:
@@ -334,19 +368,62 @@ def _issuer_and_resource(settings: HttpSettings) -> tuple[str, str]:
     return issuer, resource
 
 
+def _oauth_auth_settings(settings: HttpSettings) -> AuthSettings:
+    """AuthSettings for the self-contained OAuth mode.
+
+    The issuer is this server's own public base URL (it *is* the authorization
+    server), and the resource server URL is the ``/mcp`` endpoint ChatGPT will
+    call. Dynamic client registration is on so ChatGPT can register itself;
+    public clients (``token_endpoint_auth_method: none``) are allowed, which is
+    what ChatGPT uses with PKCE.
+    """
+    from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
+
+    _issuer, resource = _issuer_and_resource(settings)
+    issuer = settings.public_base_url or _issuer
+    return AuthSettings.model_validate(
+        {
+            "issuer_url": issuer,
+            "resource_server_url": resource,
+            "validate_token_resource": False,
+            "client_registration_options": ClientRegistrationOptions(
+                enabled=True,
+                default_scopes=[],
+            ),
+            "revocation_options": RevocationOptions(enabled=True),
+        }
+    )
+
+
 def resolve_auth(
     settings: HttpSettings, token: str | None
-) -> tuple[AuthSettings | None, StaticTokenVerifier | None]:
-    """Build the auth pair for ``MCPServer``'s constructor.
+) -> tuple[AuthSettings | None, TokenVerifier | None]:
+    """Build the ``(auth, verifier)`` pair for ``MCPServer``'s constructor.
+
+    Two mutually exclusive modes:
+
+    * **Static bearer** (default): one operator token, verified by
+      ``StaticTokenVerifier``. Correct for clients you control.
+    * **OAuth 2.1** (``oauth_enabled``): the bridge becomes its own
+      authorization server. The token verifier is derived from the provider, so
+      the bearer middleware validates issued access tokens. This is the mode a
+      ChatGPT connector can actually complete, because its UI offers OAuth but
+      has no field for a static token.
 
     The MCP SDK wires its bearer middleware only when ``AuthSettings`` is passed
-    at construction, so auth is a property of the server object, not of the
-    Starlette app. This helper keeps that pairing in one place so callers cannot
-    supply one without the other.
+    at construction, so auth is a property of the server object. This helper keeps
+    the pairing in one place. ``None`` is legal only for a loopback bind with
+    neither mode; the check is repeated so a programmatic caller cannot bypass
+    ``HttpSettings``.
 
-    ``None`` is legal only for a loopback bind; the check is repeated here so a
-    programmatic caller cannot bypass ``HttpSettings``.
+    In OAuth mode the MCP SDK derives the token verifier from the provider itself
+    (built by ``build_oauth_provider`` and passed to ``build_server`` as
+    ``auth_server_provider``) and rejects a server built with a separate
+    verifier, so this returns ``None`` for the verifier in that mode.
     """
+    if settings.oauth_enabled:
+        return _oauth_auth_settings(settings), None
+
     if token is None:
         if settings.requires_auth():
             raise ConfigurationError(
@@ -368,14 +445,38 @@ def resolve_auth(
     )
 
 
-def build_http_app(server: MCPServer, settings: HttpSettings) -> Starlette:
+def build_oauth_provider(settings: HttpSettings, pairing_code: str | None) -> ConsentOAuthProvider:
+    """The provider instance to hand to ``build_server(auth_server_provider=...)``.
+
+    Kept separate from ``resolve_auth`` because the server object needs the
+    provider directly (to build the SDK auth routes), while the verifier it also
+    needs is derived from the same provider.
+    """
+    return ConsentOAuthProvider(
+        resource=_issuer_and_resource(settings)[1],
+        pairing_code=pairing_code,
+        access_token_ttl=float(settings.oauth_access_token_ttl_seconds),
+    )
+
+
+def build_http_app(
+    server: MCPServer,
+    settings: HttpSettings,
+    *,
+    oauth_provider: ConsentOAuthProvider | None = None,
+) -> Starlette:
     """Build the Starlette app that serves ``server`` over Streamable HTTP.
 
     Auth must already be on ``server`` (see ``resolve_auth``); it is verified
     here rather than re-applied, because the SDK binds it into the server object
     and a second application would be silently ignored.
+
+    When ``oauth_provider`` is supplied (OAuth mode), a ``ConsentMiddleware`` is
+    added so the human approval step sits in front of the SDK's ``/authorize``.
+    The provider must be the same instance the server was built with, so the
+    consent approval lands in the store the token endpoint reads from.
     """
-    if settings.requires_auth() and server.settings.auth is None:
+    if not settings.oauth_enabled and settings.requires_auth() and server.settings.auth is None:
         raise ConfigurationError(
             f"refusing to serve on {settings.host!r} without a bearer token: set "
             "auth_token_env_var and export that variable, or bind to 127.0.0.1"
@@ -401,7 +502,9 @@ def build_http_app(server: MCPServer, settings: HttpSettings) -> Starlette:
                 "name": SERVER_NAME,
                 "version": SERVER_VERSION,
                 "transport": "streamable-http",
-                "auth": "bearer" if server.settings.auth is not None else "none",
+                "auth": "oauth"
+                if settings.oauth_enabled
+                else ("bearer" if server.settings.auth is not None else "none"),
             },
             headers={"cache-control": "no-store"},
         )
@@ -421,6 +524,13 @@ def build_http_app(server: MCPServer, settings: HttpSettings) -> Starlette:
             path=settings.mcp_path,
             limiter=RateLimiter(settings.rate_limit_per_minute),
         )
+
+    if settings.oauth_enabled and oauth_provider is not None:
+        # The consent gate must wrap the whole app: it interposes on
+        # GET /authorize (serving the approval form) and owns the form's POST
+        # target. It passes every other request, including the SDK's own
+        # /authorize?state=<x>#<approval> completion, straight through.
+        app.add_middleware(ConsentMiddleware, provider=oauth_provider)
     return app
 
 
@@ -462,14 +572,16 @@ def run_http(
     settings: HttpSettings,
     *,
     log_level: str = "info",
+    oauth_provider: ConsentOAuthProvider | None = None,
 ) -> None:
     """Serve ``server`` over Streamable HTTP until interrupted.
 
     ``server`` must already carry its auth settings (built with ``resolve_auth``);
     the app construction verifies that and refuses to serve a routable address
-    without a credential.
+    without a credential. In OAuth mode pass the same ``oauth_provider`` the
+    server was built with.
     """
-    app = build_http_app(server, settings)
+    app = build_http_app(server, settings, oauth_provider=oauth_provider)
     uvicorn.Server(build_uvicorn_config(app, settings, log_level=log_level)).run()
 
 
@@ -483,6 +595,8 @@ __all__ = [
     "RateLimiter",
     "StaticTokenVerifier",
     "build_http_app",
+    "build_oauth_provider",
     "build_uvicorn_config",
+    "resolve_auth",
     "run_http",
 ]

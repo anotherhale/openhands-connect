@@ -28,7 +28,12 @@ from openhands_connect.domain.registry import EnvironmentRegistry
 from openhands_connect.mcp_server.server import build_server
 from openhands_connect.policy import PolicyEngine
 from openhands_connect.redaction import Redactor
-from openhands_connect.remote import HttpSettings, resolve_auth, run_http
+from openhands_connect.remote import (
+    HttpSettings,
+    build_oauth_provider,
+    resolve_auth,
+    run_http,
+)
 from openhands_connect.service import ConnectService
 
 AUDIT_LOG_ENV_VAR = "OH_CONNECT_AUDIT_LOG"
@@ -164,14 +169,23 @@ def _http_settings(config: LoadedConfig, *, host: str | None, port: int | None) 
 
 
 def _resolve_http_token(settings: HttpSettings) -> str | None:
-    """Read the bearer token from its named environment variable.
+    """Read the bearer token — or, in OAuth mode, the pairing code — from its env var.
 
     An unset variable on a listener that requires auth is a startup error, not
     a request-time surprise: a gateway that begins accepting anonymous task
     creation because a variable was not exported is exactly the failure this
     check prevents.
+
+    In OAuth mode the same resolution applies to the operator pairing code: it
+    is the secret that gates consent, so a missing one must stop the process
+    rather than yield an authorization server anyone can approve themselves on.
     """
-    if settings.auth_token_env_var is None:
+    env_var = (
+        settings.oauth_pairing_code_env_var
+        if settings.oauth_enabled
+        else settings.auth_token_env_var
+    )
+    if env_var is None:
         if settings.requires_auth():
             raise ConfigurationError(
                 f"http transport bound to {settings.host!r} requires a bearer token: "
@@ -179,11 +193,9 @@ def _resolve_http_token(settings: HttpSettings) -> str | None:
                 "or bind to a loopback address such as 127.0.0.1"
             )
         return None
-    token = os.environ.get(settings.auth_token_env_var)
+    token = os.environ.get(env_var)
     if not token:
-        raise ConfigurationError(
-            f"http transport requires {settings.auth_token_env_var}, which is not set"
-        )
+        raise ConfigurationError(f"http transport requires {env_var}, which is not set")
     return token
 
 
@@ -195,9 +207,20 @@ def main(argv: list[str] | None = None) -> None:
         if args.transport == "http":
             settings = _http_settings(config, host=args.host, port=args.port)
             token = _resolve_http_token(settings)
-            auth, verifier = resolve_auth(settings, token)
-            server = build_server(service, auth=auth, token_verifier=verifier)
-            run_http(server, settings, log_level=args.log_level)
+            if settings.oauth_enabled:
+                provider = build_oauth_provider(settings, token)
+                auth, verifier = resolve_auth(settings, token)
+                server = build_server(
+                    service,
+                    auth=auth,
+                    token_verifier=verifier,
+                    auth_server_provider=provider,
+                )
+                run_http(server, settings, log_level=args.log_level, oauth_provider=provider)
+            else:
+                auth, verifier = resolve_auth(settings, token)
+                server = build_server(service, auth=auth, token_verifier=verifier)
+                run_http(server, settings, log_level=args.log_level)
             return
 
         build_server(service).run()

@@ -10,7 +10,7 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
-from mcp.server.auth.provider import TokenVerifier
+from mcp.server.auth.provider import OAuthAuthorizationServerProvider, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 
@@ -41,6 +41,7 @@ def build_server(
     *,
     auth: AuthSettings | None = None,
     token_verifier: TokenVerifier | None = None,
+    auth_server_provider: OAuthAuthorizationServerProvider[Any, Any, Any] | None = None,
 ) -> MCPServer:
     """Assemble the tool surface.
 
@@ -70,6 +71,7 @@ def build_server(
         lifespan=lifespan,
         auth=auth,
         token_verifier=token_verifier,
+        auth_server_provider=auth_server_provider,
         instructions=(
             "Bridge to explicitly configured OpenHands execution environments. "
             "Call list_environments first, then pass an environment_id to every "
