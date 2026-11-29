@@ -67,18 +67,22 @@ Orchestrators cannot hold credentials. `/healthz` reports liveness and the
 transport/auth *mode* only. It must not reveal environment ids, versions, or
 whether a credential is configured: unauthenticated metadata is still metadata.
 
-### 5. Do not implement OAuth in this change
+### 5. Do not implement OAuth in *this* change
 
 The MCP SDK ships `create_auth_routes` and the
 `OAuthAuthorizationServerProvider` protocol, so OAuth is bounded work rather
-than a rewrite. It is still out of scope here because the hard part is not the
-protocol: it is a consent decision. `authorize` is where a human approves a
-client, and this bridge has no user identity model. An auto-approving `authorize`
-is indistinguishable from no authentication while looking more reassuring —
-exactly the kind of capability theatre ADR 0001 and the charter forbid.
+than a rewrite. It is still out of scope for ADR 0003 because the hard part is
+not the protocol: it is a consent decision. `authorize` is where a human approves
+a client, and this bridge has no user identity model. An auto-approving
+`authorize` is indistinguishable from no authentication while looking more
+reassuring — exactly the kind of capability theatre ADR 0001 and the charter
+forbid.
 
-OAuth is therefore recorded as a defined follow-up with its prerequisites
-written down, not as a half-built feature.
+OAuth was therefore recorded as a defined follow-up with its prerequisites
+written down, not as a half-built feature. **That follow-up is now delivered; see
+[ADR 0004](0004-oauth-authorization-server.md)**, which implements OAuth mode
+with a pairing-code consent gate that lives in the provider, not only in the
+form handler.
 
 ## Consequences
 
@@ -161,8 +165,11 @@ audit log — worse than an honest `"local"`.
 
 ## Follow-ups
 
-1. OAuth authorization server mode, gated on a consent design (pre-registered
-   clients or an operator pairing code) so `authorize` cannot auto-approve.
+1. ~~OAuth authorization server mode, gated on a consent design (pre-registered
+   clients or an operator pairing code) so `authorize` cannot auto-approve.~~
+   **Delivered in [ADR 0004](0004-oauth-authorization-server.md).**
 2. OpenAI Secure MCP Tunnel instructions, once tunnel credentials exist to
    verify them.
 3. Shared rate limiting for multi-replica deployments.
+4. A shared OAuth token store for multi-replica deployments (ADR 0004 ships an
+   in-memory one).
