@@ -58,7 +58,8 @@ from mcp.server.auth.provider import (
     TokenError,
     construct_redirect_uri,
 )
-from mcp.shared.auth import OAuthClientInformationFull, OAuthToken
+from mcp.shared.auth import InvalidRedirectUriError, OAuthClientInformationFull, OAuthToken
+from pydantic import AnyUrl, ValidationError
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 LOGGER = logging.getLogger(__name__)
@@ -76,6 +77,51 @@ DEFAULT_REFRESH_TOKEN_TTL_SECONDS = 30 * 24 * 3600.0
 
 class PairingRequiredError(Exception):
     """The consent step was reached without a valid operator pairing code."""
+
+
+class ConsentSecurityError(Exception):
+    """A consent or authorization request violated a binding or rate limit.
+
+    Carries only an HTTP status and a message that is safe to show the operator.
+    It never holds the pairing code, an approval token, or the client's state, so
+    it can be logged and rendered without redaction risk.
+    """
+
+    def __init__(self, status_code: int, message: str) -> None:
+        super().__init__(message)
+        self.status_code = status_code
+        self.message = message
+
+
+@dataclass(frozen=True)
+class _ConsentTransaction:
+    """The immutable OAuth authorization request a consent approval is bound to.
+
+    The consent page renders these fields so the operator sees exactly what they
+    are approving, and the same values are stored server-side behind an opaque
+    handle. ``authorize`` recomputes this from the parameters the SDK actually
+    parsed on the completion request and refuses unless it matches the approved
+    transaction in every field. Because the handle is single-use and the match is
+    on the parsed request — never on a hidden form field — tampering with any
+    parameter (client, redirect, resource, PKCE, state) breaks the approval.
+    """
+
+    client_id: str
+    redirect_uri: str
+    resource: str | None
+    code_challenge: str
+    code_challenge_method: str
+    state: str | None
+
+    def bound_parameters(self) -> tuple[str, str, str, str, str, str | None]:
+        return (
+            self.client_id,
+            self.redirect_uri,
+            self.resource or "",
+            self.code_challenge,
+            self.code_challenge_method,
+            self.state,
+        )
 
 
 @dataclass
@@ -135,6 +181,10 @@ class ConsentOAuthProvider:
         access_token_ttl: float = DEFAULT_ACCESS_TOKEN_TTL_SECONDS,
         refresh_token_ttl: float = DEFAULT_REFRESH_TOKEN_TTL_SECONDS,
         approval_ttl: float = 300.0,
+        pairing_max_failures: int = 5,
+        pairing_failure_window: float = 60.0,
+        pairing_lockout: float = 300.0,
+        consent_max_body_bytes: int = 16 * 1024,
         clock: Any = _now,
     ) -> None:
         self._resource = resource
@@ -143,14 +193,26 @@ class ConsentOAuthProvider:
         self._access_ttl = access_token_ttl
         self._refresh_ttl = refresh_token_ttl
         self._approval_ttl = approval_ttl
+        self._pairing_max_failures = pairing_max_failures
+        self._pairing_failure_window = pairing_failure_window
+        self._pairing_lockout = pairing_lockout
+        self.consent_max_body_bytes = consent_max_body_bytes
         self._clock = clock
         self._clients: dict[str, OAuthClientInformationFull] = {}
         self._codes: dict[str, _StoredCode] = {}
         self._by_refresh: dict[str, _StoredTokens] = {}
         self._by_access: dict[str, _StoredTokens] = {}
-        #: Single-use approval tokens minted after the operator enters the
-        #: pairing code. Short-lived and consumed the moment a code is issued.
-        self._approvals: dict[str, float] = {}
+        #: Single-use handles for approved transactions, mapped to the exact
+        #: request they approved. Short-lived and consumed by ``authorize``.
+        self._approvals: dict[str, tuple[_ConsentTransaction, float]] = {}
+        #: Pending requests being shown on a consent form, keyed by an opaque id
+        #: the form embeds. The server holds the request; the form never does.
+        self._pending: dict[str, tuple[_ConsentTransaction, float]] = {}
+        #: Per-client pairing-code failures inside the rolling window, and the
+        #: monotonic instant a client is locked out until. Keyed by client id so
+        #: one abusive client cannot reset the lockout by rotating its guesses.
+        self._pairing_failures: dict[str, list[float]] = {}
+        self._pairing_locked_until: dict[str, float] = {}
         #: Number of grants a human has approved. Surfaced for tests and audit.
         self.approved_grants = 0
 
@@ -167,23 +229,129 @@ class ConsentOAuthProvider:
             return False
         return hmac.compare_digest(presented, self._pairing_code)
 
-    def grant_approval(self, *, pairing_code: str | None) -> str | None:
-        """Mint a single-use approval token if the pairing code is valid.
+    def begin_transaction(
+        self,
+        *,
+        client_id: str,
+        redirect_uri: str,
+        resource: str | None,
+        code_challenge: str,
+        code_challenge_method: str,
+        state: str | None,
+    ) -> tuple[str, _ConsentTransaction]:
+        """Record a pending authorization request for the consent screen.
 
-        Called by the consent endpoint after the human submits the pairing code.
-        The token is what gets carried in ``state`` during the redirect back to
-        ``/authorize``; the pairing code itself never appears in a URL, so it
-        cannot leak through browser history or a proxy access log.
+        Called when the consent form is served, from the request the middleware
+        has already validated against the registered client. Returns an opaque
+        transaction id the form embeds; the form carries *no* request fields, so
+        a tampered hidden field can only name a transaction that does not exist,
+        never swap the displayed request for a different one.
         """
-        if not self.verify_pairing_code(pairing_code):
-            return None
-        approval = _token("apr")
-        self._approvals[approval] = self._clock() + self._approval_ttl
-        return approval
+        transaction = _ConsentTransaction(
+            client_id=client_id,
+            redirect_uri=redirect_uri,
+            resource=resource,
+            code_challenge=code_challenge,
+            code_challenge_method=code_challenge_method,
+            state=state or None,
+        )
+        txn_id = _token("txn")
+        self._pending[txn_id] = (transaction, self._clock() + self._approval_ttl)
+        return txn_id, transaction
 
-    def _consume_approval(self, approval: str) -> bool:
-        expires_at = self._approvals.pop(approval, None)
-        return expires_at is not None and expires_at > self._clock()
+    def approve_transaction(
+        self, *, txn_id: str, pairing_code: str | None
+    ) -> tuple[str, _ConsentTransaction]:
+        """Redeem the pairing code for an approval handle bound to ``txn_id``.
+
+        The transaction is looked up server-side by its id; a stale, unknown, or
+        tampered id is refused before the pairing code is even considered. A
+        wrong guess counts toward the client's failure budget and imposes a
+        cooldown; every failure raises :class:`ConsentSecurityError` with a
+        message that carries no secret. Returns the handle and the transaction so
+        the caller can rebuild the completion request from server-held data.
+        """
+        entry = self._pending.get(txn_id)
+        if entry is None or entry[1] <= self._clock():
+            self._pending.pop(txn_id, None)
+            raise ConsentSecurityError(400, "This approval request has expired. Start again.")
+        transaction, _expires = entry
+        client_id = transaction.client_id
+
+        if self._is_locked_out(client_id=client_id):
+            raise ConsentSecurityError(
+                429,
+                "Too many incorrect pairing attempts. Wait and try again.",
+            )
+        if not self._pairing_code or not self.verify_pairing_code(pairing_code):
+            self._record_pairing_failure(client_id=client_id)
+            raise ConsentSecurityError(401, "Incorrect pairing code. Try again.")
+        self._clear_pairing_failures(client_id=client_id)
+
+        # A transaction is approved exactly once; drop it so the same form cannot
+        # mint a second handle.
+        self._pending.pop(txn_id, None)
+        approval = _token("apr")
+        self._approvals[approval] = (transaction, self._clock() + self._approval_ttl)
+        return approval, transaction
+
+    def _consume_approval(self, approval: str) -> _ConsentTransaction | None:
+        entry = self._approvals.pop(approval, None)
+        if entry is None:
+            return None
+        transaction, expires_at = entry
+        return transaction if expires_at > self._clock() else None
+
+    def is_live_approval_handle(self, state: str | None) -> bool:
+        """True if ``state``'s suffix names an approval that is still valid.
+
+        The middleware uses this (without consuming anything) to tell a genuine
+        completion redirect apart from a fresh request whose *client* state merely
+        contains a ``#``. Discriminating on a live handle — not on the presence of
+        ``#`` — is what lets a legitimate ``#``-bearing state through to consent.
+        """
+        if not state:
+            return False
+        _client_state, delimiter, approval = state.rpartition("#")
+        if not delimiter or not approval:
+            return False
+        entry = self._approvals.get(approval)
+        return entry is not None and entry[1] > self._clock()
+
+    # -- pairing-code attempt limiting (fail closed on abuse) --------------
+
+    def _is_locked_out(self, *, client_id: str) -> bool:
+        locked_until = self._pairing_locked_until.get(client_id)
+        if locked_until is None:
+            return False
+        if self._clock() < locked_until:
+            return True
+        # Lockout elapsed: start a fresh window rather than counting forever.
+        self._pairing_locked_until.pop(client_id, None)
+        self._pairing_failures.pop(client_id, None)
+        return False
+
+    def _record_pairing_failure(self, *, client_id: str) -> None:
+        now = self._clock()
+        attempts = [
+            t
+            for t in self._pairing_failures.get(client_id, [])
+            if now - t <= self._pairing_failure_window
+        ]
+        attempts.append(now)
+        self._pairing_failures[client_id] = attempts
+        if len(attempts) >= self._pairing_max_failures:
+            self._pairing_locked_until[client_id] = now + self._pairing_lockout
+            self._pairing_failures[client_id] = []
+            LOGGER.warning(
+                "pairing-code lockout engaged for client %s after %d failures",
+                client_id,
+                self._pairing_max_failures,
+            )
+
+    def _clear_pairing_failures(self, *, client_id: str) -> None:
+        self._pairing_failures.pop(client_id, None)
+        self._pairing_locked_until.pop(client_id, None)
 
     # -- client registration (RFC 7591) -----------------------------------
 
@@ -208,22 +376,26 @@ class ConsentOAuthProvider:
         """Complete the authorization step and return the client redirect URL.
 
         The consent decision happens here. The SDK calls this after validating
-        the client, the redirect URI, and the requested scopes, so by the time
-        it returns we know the redirect target is one the client registered.
+        the client, the redirect URI, the PKCE challenge, and the requested
+        scopes, so by the time it returns we know the redirect target is one the
+        client registered.
 
-        Approval is gated on an operator pairing code supplied out of band. The
-        consent form redeems that code for a single-use approval token, which it
-        carries in the ``state`` parameter as ``<opaque>#<approval>``; the
-        pairing code itself never travels to the client. A bare ``state`` with no
-        approval token, or an absent one, denies. This keeps the approval on a
-        channel the client cannot forge.
+        The consent middleware has already obtained operator approval bound to a
+        specific request and handed the completion a single-use handle carried in
+        ``state``. We recompute the transaction from the parameters the SDK
+        parsed here and require an exact match, so the approval cannot be moved
+        to another client, redirect URI, resource, PKCE challenge, or state — and
+        a modified hidden form field cannot approve a different transaction than
+        the one the operator saw. ``state`` is returned to the client exactly as
+        it arrived; the handle never travels back to the client.
         """
         if params.code_challenge is None:
             raise AuthorizeError(
                 error="invalid_request",
                 error_description="PKCE code_challenge is required",
             )
-        if not self._consent_granted(params.state):
+        transaction = self._consent_granted(str(client.client_id), params)
+        if transaction is None:
             raise AuthorizeError(
                 error="access_denied",
                 error_description=(
@@ -244,28 +416,48 @@ class ConsentOAuthProvider:
             subject=self._subject_for(client),
             expires_at=self._clock() + self._code_ttl,
         )
-        # The inbound state is "<client state>#<approval token>". Only the client
-        # portion may travel back: the approval token is a server-side secret, and
-        # the client's own state must round-trip verbatim so its CSRF check holds.
-        client_state = params.state.partition("#")[0] if params.state else None
         return construct_redirect_uri(
             str(params.redirect_uri),
             code=code,
-            state=client_state or None,
+            state=transaction.state,
         )
 
-    def _consent_granted(self, state: str | None) -> bool:
-        # The consent redirect carries state "<client state>#<approval token>".
-        # A bare state from a programmatic client, or a missing one, is refused:
-        # there is no path to a token that skips the operator. The approval token
-        # is single-use and short-lived, so replaying the redirect fails too.
-        if not state or "#" not in state:
-            return False
-        _client_state, _, approval = state.partition("#")
-        granted = self._consume_approval(approval)
-        if granted:
-            self.approved_grants += 1
-        return granted
+    def _consent_granted(
+        self, client_id: str, params: AuthorizationParams
+    ) -> _ConsentTransaction | None:
+        """Return the approved transaction if the handle matches this request.
+
+        ``params.state`` is ``<client state>#<approval handle>`` only on the
+        completion redirect the middleware issued; a bare or absent state, or a
+        client that tries to skip consent, has no handle and is refused. When a
+        handle is present it must decode to a live approval **and** that approval
+        must bind every field of the request the SDK is now authorizing.
+        """
+        if not params.state:
+            return None
+        client_state, delimiter, approval = params.state.rpartition("#")
+        if not delimiter or not approval:
+            return None
+        approved = self._consume_approval(approval)
+        if approved is None:
+            return None
+
+        presented = _ConsentTransaction(
+            client_id=client_id,
+            redirect_uri=str(params.redirect_uri),
+            resource=params.resource,
+            code_challenge=params.code_challenge,
+            code_challenge_method="S256",
+            state=client_state or None,
+        )
+        if presented != approved:
+            LOGGER.warning(
+                "rejected consent approval: request does not match the approved transaction"
+            )
+            return None
+
+        self.approved_grants += 1
+        return approved
 
     @staticmethod
     def _subject_for(client: OAuthClientInformationFull) -> str:
@@ -338,10 +530,11 @@ class ConsentOAuthProvider:
                 error="invalid_scope",
                 error_description="requested scope exceeds the original grant",
             )
-        # Rotate: the presented refresh token dies with this exchange, so a
-        # stolen copy that is used after the legitimate client is rejected.
+        # Rotate: the presented refresh token and the access token issued
+        # alongside it die with this exchange, so a stolen copy used after the
+        # legitimate client is rejected. Only this grant is revoked — a second,
+        # independently issued grant for the same client keeps working.
         self._revoke_refresh(refresh_token.token)
-        self._revoke_access_by_client(stored.client_id)
         return self._issue(
             client_id=stored.client_id,
             scopes=scopes or list(stored.scopes),
@@ -427,10 +620,6 @@ class ConsentOAuthProvider:
         if stored is not None:
             self._by_access.pop(stored.access_token, None)
 
-    def _revoke_access_by_client(self, client_id: str) -> None:
-        for token in [t for t, s in self._by_access.items() if s.client_id == client_id]:
-            self._by_access.pop(token, None)
-
 
 def generate_pairing_code() -> str:
     """A fresh operator pairing code, for provisioning ``oauth_pairing_code_env_var``."""
@@ -442,14 +631,15 @@ class ConsentMiddleware:
 
     ChatGPT opens ``/authorize`` in the user's browser. Without a human check
     there, anyone who learns the URL obtains a token. This middleware intercepts
-    that request: instead of forwarding it, it serves a small form asking for the
-    operator's pairing code. When the code is correct it mints a single-use
-    approval token and issues a 302 back to ``/authorize`` with
-    ``state=<original>#<approval>``; the provider consumes that approval and
-    completes the normal flow.
+    that request: instead of forwarding it, it validates the request against the
+    registered client, records it server-side behind an opaque id, and serves a
+    small form asking for the operator's pairing code. When the code is correct
+    the request is approved and a 302 sends the browser back to ``/authorize``
+    with a single-use approval handle in ``state``; the provider completes the
+    flow only if the completion request matches the approved transaction first.
 
     Only ``GET /authorize`` is interposed. The SDK's own POST handling and every
-    other path pass straight through, and the ``<state>#<approval>`` form is
+    other path pass straight through, and the ``<client state>#<handle>`` form is
     forwarded untouched so the provider can validate it.
     """
 
@@ -473,96 +663,198 @@ class ConsentMiddleware:
             return
         query = _parse_query(scope.get("query_string", b""))
         state = query.get("state")
-        # Already carrying an approval token: let the SDK complete the exchange.
-        if state and "#" in state:
+        # Already carrying a live approval handle: let the SDK complete the
+        # exchange. Discriminate on a live handle, not on the mere presence of
+        # '#', so a client state that legitimately contains '#' still gets consent.
+        if self.provider.is_live_approval_handle(state):
             await self.app(scope, receive, send)
             return
         await self._serve_form(scope, send, query)
 
     async def _serve_form(self, scope: Scope, send: Send, query: dict[str, str]) -> None:
+        """Show the operator exactly what they are being asked to approve.
+
+        The request is validated here — against the registered client, the
+        registered redirect URI, and a mandatory PKCE challenge — and stored
+        server-side. The form embeds only an opaque transaction id, so the fields
+        it displays are the ones the provider will honour; there is no request
+        data in the DOM for an attacker to swap.
+        """
         from html import escape
 
-        client_name = escape(query.get("client_id", "an MCP client"))
-        hidden_query = escape(scope.get("query_string", b"").decode())
-        # The form posts the pairing code; the browser then receives a redirect
-        # to /authorize?state=<original>#<approval>. We do this with a tiny
-        # inline handler because keeping it server-side avoids putting the code
-        # in a URL at all.
+        try:
+            txn_id, transaction, client_name = await self._prepare_transaction(query)
+        except ConsentSecurityError as exc:
+            await _send_html(send, exc.status_code, f"<p>{escape(exc.message)}</p>")
+            return
+
+        rows = "".join(
+            f"<tr><th>{escape(label)}</th><td><code>{escape(value)}</code></td></tr>"
+            for label, value in _describe_transaction(transaction, client_name)
+        )
         body = f"""<!doctype html><html><head><meta charset="utf-8">
-<title>Authorize {client_name}</title>
-<style>body{{font-family:system-ui,sans-serif;max-width:32rem;margin:4rem auto;padding:0 1rem}}
+<title>Authorize {escape(client_name)}</title>
+<style>body{{font-family:system-ui,sans-serif;max-width:34rem;margin:4rem auto;padding:0 1rem}}
 input,button{{font-size:1rem;padding:.5rem;width:100%;box-sizing:border-box;margin:.5rem 0}}
-button{{background:#111;color:#fff;border:0;cursor:pointer}}code{{word-break:break-all}}</style>
+button{{background:#111;color:#fff;border:0;cursor:pointer}}
+table{{width:100%;border-collapse:collapse;margin:1rem 0}}
+th{{text-align:left;font-weight:600;padding:.25rem .5rem .25rem 0;
+vertical-align:top;white-space:nowrap}}
+td{{padding:.25rem 0}}code{{word-break:break-all}}</style>
 </head><body>
-<h1>Authorize {client_name}</h1>
+<h1>Authorize {escape(client_name)}</h1>
 <p>A client is requesting access to this OpenHands Connect bridge, which can
-run agents that read and modify files. Enter the operator pairing code (the
-value of the server's configured <code>oauth_pairing_code_env_var</code>) to
-approve it.</p>
+run agents that read and modify files. Check the details, then enter the
+operator pairing code to approve.</p>
+<table>{rows}</table>
 <form method="post" action="/__connect/consent">
-  <input type="hidden" name="request_query" value="{hidden_query}">
+  <input type="hidden" name="txn" value="{escape(txn_id)}">
   <label for="code">Pairing code</label>
   <input id="code" name="pairing_code" autocomplete="off" required autofocus>
   <button type="submit">Approve</button>
 </form>
 </body></html>"""
-        payload = body.encode()
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 200,
-                "headers": [
-                    (b"content-type", b"text/html; charset=utf-8"),
-                    (b"content-length", str(len(payload)).encode()),
-                    (b"cache-control", b"no-store"),
-                ],
-            }
+        await _send_html(send, 200, body)
+
+    async def _prepare_transaction(
+        self, query: dict[str, str]
+    ) -> tuple[str, _ConsentTransaction, str]:
+        """Validate the authorize query against the registered client, then record it.
+
+        Mirrors the SDK's own validation so the identity shown to the operator is
+        the one the SDK will later enforce. Any failure raises a secret-free
+        :class:`ConsentSecurityError`.
+        """
+        client_id = query.get("client_id")
+        if not client_id:
+            raise ConsentSecurityError(400, "The authorization request is missing a client_id.")
+        client = await self.provider.get_client(client_id)
+        if client is None:
+            raise ConsentSecurityError(400, "Unknown client. Start the connection again.")
+
+        challenge = query.get("code_challenge")
+        if not challenge:
+            raise ConsentSecurityError(400, "The authorization request is missing code_challenge.")
+        method = query.get("code_challenge_method", "S256")
+        if method != "S256":
+            raise ConsentSecurityError(400, "Only the S256 PKCE method is supported.")
+
+        raw_redirect = query.get("redirect_uri")
+        redirect: AnyUrl | None
+        if raw_redirect is None:
+            redirect = None
+        else:
+            try:
+                redirect = AnyUrl(raw_redirect)
+            except ValidationError:
+                raise ConsentSecurityError(400, "The redirect_uri is not a valid URL.") from None
+        try:
+            resolved_redirect = client.validate_redirect_uri(redirect)
+        except InvalidRedirectUriError:
+            raise ConsentSecurityError(
+                400, "The redirect_uri is not registered for this client."
+            ) from None
+
+        txn_id, transaction = self.provider.begin_transaction(
+            client_id=str(client.client_id),
+            redirect_uri=str(resolved_redirect),
+            resource=query.get("resource"),
+            code_challenge=challenge,
+            code_challenge_method=method,
+            state=query.get("state"),
         )
-        await send({"type": "http.response.body", "body": payload})
+        client_name = (client.client_name or "").strip() or str(client.client_id)
+        return txn_id, transaction, client_name
 
     async def handle_consent_submission(self, scope: Scope, receive: Receive, send: Send) -> None:
         """Redeem a pairing code submitted by the consent form.
 
-        On success, redirect (302) to ``/authorize`` with the original query and
-        ``state`` rewritten to carry a fresh approval token. On failure, re-serve
-        the form with an error, never a token.
+        On success, redirect (302) to ``/authorize`` with the request the provider
+        holds, its ``state`` carrying the single-use approval handle. On failure,
+        send a short, secret-free error and never a token.
         """
+        from html import escape
         from urllib.parse import urlencode
 
-        body = await _read_body(receive)
-        form = _parse_query(body)
-        request_query = form.get("request_query", "")
-        pairing_code = form.get("pairing_code")
-        approval = self.provider.grant_approval(pairing_code=pairing_code)
-        original = _parse_query(request_query.encode())
-        if approval is None:
-            payload = b"<html><body><p>Incorrect pairing code. Try again.</p></body></html>"
-            await send(
-                {
-                    "type": "http.response.start",
-                    "status": 401,
-                    "headers": [
-                        (b"content-type", b"text/html; charset=utf-8"),
-                        (b"content-length", str(len(payload)).encode()),
-                    ],
-                }
-            )
-            await send({"type": "http.response.body", "body": payload})
+        max_body = self.provider.consent_max_body_bytes
+        try:
+            body = await _read_body(receive, max_bytes=max_body)
+        except ConsentSecurityError as exc:
+            await _send_html(send, exc.status_code, f"<p>{escape(exc.message)}</p>")
             return
-        merged = dict(original)
-        merged["state"] = f"{original.get('state', '')}#{approval}"
-        location = f"{self.path}?{urlencode(merged)}"
-        await send(
-            {
-                "type": "http.response.start",
-                "status": 302,
-                "headers": [
-                    (b"location", location.encode()),
-                    (b"cache-control", b"no-store"),
-                ],
-            }
-        )
-        await send({"type": "http.response.body", "body": b""})
+
+        form = _parse_query(body)
+        try:
+            approval, transaction = self.provider.approve_transaction(
+                txn_id=form.get("txn", ""), pairing_code=form.get("pairing_code")
+            )
+        except ConsentSecurityError as exc:
+            await _send_html(send, exc.status_code, f"<p>{escape(exc.message)}</p>")
+            return
+
+        # Rebuild the authorize query from the transaction the provider holds —
+        # never from client-supplied form fields — and carry the handle in state.
+        params = {
+            "response_type": "code",
+            "client_id": transaction.client_id,
+            "redirect_uri": transaction.redirect_uri,
+            "code_challenge": transaction.code_challenge,
+            "code_challenge_method": transaction.code_challenge_method,
+            "state": f"{transaction.state or ''}#{approval}",
+        }
+        if transaction.resource is not None:
+            params["resource"] = transaction.resource
+        await _send_redirect(send, f"{self.path}?{urlencode(params)}")
+
+
+def _describe_transaction(
+    transaction: _ConsentTransaction, client_name: str
+) -> list[tuple[str, str]]:
+    """Human-readable, secret-free summary of what the operator is approving."""
+    return [
+        ("Client", client_name),
+        ("Client ID", transaction.client_id),
+        ("Redirects to", transaction.redirect_uri),
+        ("Resource", transaction.resource or "(not specified)"),
+        ("PKCE challenge (S256)", transaction.code_challenge),
+        ("Client state", transaction.state or "(none)"),
+    ]
+
+
+async def _send_html(send: Send, status: int, fragment: str) -> None:
+    body = (
+        '<!doctype html><html><head><meta charset="utf-8">'
+        "<title>OpenHands Connect consent</title>"
+        "<style>body{font-family:system-ui,sans-serif;max-width:34rem;"
+        "margin:4rem auto;padding:0 1rem}</style>"
+        f"</head><body>{fragment}</body></html>"
+    ).encode()
+    await send(
+        {
+            "type": "http.response.start",
+            "status": status,
+            "headers": [
+                (b"content-type", b"text/html; charset=utf-8"),
+                (b"content-length", str(len(body)).encode()),
+                (b"cache-control", b"no-store"),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": body})
+
+
+async def _send_redirect(send: Send, location: str) -> None:
+    await send(
+        {
+            "type": "http.response.start",
+            "status": 302,
+            "headers": [
+                (b"location", location.encode()),
+                (b"cache-control", b"no-store"),
+            ],
+        }
+    )
+    await send({"type": "http.response.body", "body": b""})
 
 
 def _parse_query(raw: bytes) -> dict[str, str]:
@@ -574,13 +866,24 @@ def _parse_query(raw: bytes) -> dict[str, str]:
     return {key: values[0] for key, values in parsed.items() if values}
 
 
-async def _read_body(receive: Receive) -> bytes:
+async def _read_body(receive: Receive, *, max_bytes: int) -> bytes:
+    """Read a request body, refusing one larger than ``max_bytes``.
+
+    The consent form is tiny; anything larger is a malformed or hostile request.
+    Reading it in full before deciding would let a caller make the server buffer
+    an unbounded body, so the limit is enforced as the chunks arrive.
+    """
     chunks: list[bytes] = []
+    total = 0
     while True:
         message = await receive()
         if message["type"] != "http.request":
             break
-        chunks.append(message.get("body", b""))
+        chunk = message.get("body", b"")
+        total += len(chunk)
+        if total > max_bytes:
+            raise ConsentSecurityError(413, "The request body is too large.")
+        chunks.append(chunk)
         if not message.get("more_body", False):
             break
     return b"".join(chunks)
