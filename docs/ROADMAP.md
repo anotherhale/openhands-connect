@@ -27,7 +27,36 @@ Delivered across PRs #4, #10, #11, #13 and #14.
   rejection, DNS failure, closed port, no response) instead of an exception
   class name, so the caller learns the kind of failure without the raw upstream
   text — which can contain a host or URL — reaching tool output.
+- [x] Serve remote MCP clients over Streamable HTTP (`--transport http`), with a
+  bearer token, DNS-rebinding protection, per-client rate limiting, and
+  fail-closed startup: a non-loopback bind with no configured credential is
+  refused before the socket opens. Verified end to end against a live Agent
+  Server — the agent's file side effect is asserted, not just its status.
+- [x] Reference container deployment (`Dockerfile`, `docker-compose.example.yml`)
+  with a non-root user, no credential in the image, a read-only root filesystem,
+  and a loopback-published port. Built and run: the container serves `/healthz`,
+  `401`s an unauthenticated MCP call, `421`s a foreign `Host`, `413`s an
+  oversized body, rate-limits to `429`, exits `0` on `SIGTERM`, and completes a
+  real task lifecycle against a live Agent Server through
+  `scripts/e2e_deployed.py`. See the evidence table in
+  [SECURITY.md](SECURITY.md).
+- [x] Forwarded-header trust is opt-in and names its proxies; the rate limiter
+  keys on the TCP peer, not a spoofable `X-Forwarded-For`, and a hostile
+  `Origin` is rejected. This closed a real rate-limit bypass (the old default
+  trusted `X-Forwarded-For` from loopback). A regression test drives the
+  production uvicorn config on a real socket. See
+  [ADR 0003](adr/0003-remote-transport-and-auth.md).
 - [ ] Secure relay/tunnel design and implementation if needed.
+  Blocked on credentials that do not exist in the validation environment.
+  Requirement analysis is complete and recorded in
+  [CHATGPT-INTEGRATION.md](CHATGPT-INTEGRATION.md): OpenAI Secure MCP Tunnel
+  needs a `tunnel_id` and `CONTROL_PLANE_API_KEY`; a public ingress needs an
+  HTTPS endpoint. Neither is provisioned here, so no tunnel claim is made.
+- [ ] OAuth authorization-server mode for ChatGPT. The MCP SDK supplies
+  `create_auth_routes` and the `OAuthAuthorizationServerProvider` protocol, so
+  this is bounded work rather than a rewrite. It is gated on a consent design —
+  an auto-approving `authorize` would be authentication theatre — see
+  [ADR 0003](adr/0003-remote-transport-and-auth.md).
 - [ ] Credential-provider abstraction.
 
 ## v0.3 — Client experience and customization

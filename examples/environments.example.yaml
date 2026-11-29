@@ -51,3 +51,45 @@ environments:
       - get_task
       - get_task_logs
       - get_task_result
+
+# ---------------------------------------------------------------------------
+# Optional: serve remote MCP clients over Streamable HTTP.
+#
+# Without this section the bridge is stdio-only, and only a process that spawns
+# it can use it. With it, run:  openhands-connect --transport http
+# (CLI --host/--port override the values here.)
+#
+# A bind to anything other than a loopback address REQUIRES a bearer token: the
+# bridge refuses to start otherwise, because a reachable endpoint here can start
+# autonomous agents. Set the variable named below in the environment; the value
+# is never written to this file.
+#
+#   python -c 'import secrets;print(secrets.token_urlsafe(32))'
+#
+# `public_base_url` is what clients dial. It must be https unless it is
+# loopback, since the bearer token would otherwise cross the wire in clear text.
+# Setting it also extends the accepted Host headers (DNS-rebinding protection)
+# to that hostname, which is required behind a tunnel or reverse proxy.
+#
+# ChatGPT cannot use a static bearer token; see docs/CHATGPT-INTEGRATION.md.
+# ---------------------------------------------------------------------------
+# server:
+#   host: 127.0.0.1
+#   port: 8765
+#   mcp_path: /mcp
+#   health_path: /healthz
+#   auth_token_env_var: OH_CONNECT_HTTP_TOKEN
+#   public_base_url: https://bridge.example.com
+#   rate_limit_per_minute: 120
+#   allowed_hosts:
+#     - bridge.example.com
+#   allowed_origins:
+#     - https://bridge.example.com
+#   # Forwarded-header trust is OFF by default and should stay off unless a
+#   # reverse proxy you control fronts this server. Turning it on REQUIRES a
+#   # non-empty trusted_proxy_ips list (the proxy's address); without it the
+#   # config is refused, because trusting X-Forwarded-For from an unnamed peer
+#   # lets a direct client spoof its address and reset its rate-limit budget.
+#   trust_forwarded_proto: false
+#   trusted_proxy_ips: []
+

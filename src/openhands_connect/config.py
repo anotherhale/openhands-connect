@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import os
 from pathlib import Path
-from typing import Annotated, Any
+from typing import TYPE_CHECKING, Annotated, Any
 
 import yaml
 from pydantic import BaseModel, ConfigDict, Field, ValidationError, field_validator
@@ -22,6 +22,9 @@ from openhands_connect.domain.models import (
     Operation,
     ProviderKind,
 )
+
+if TYPE_CHECKING:
+    from openhands_connect.remote import HttpSettings
 
 DEFAULT_CONFIG_PATH = Path("config/environments.yaml")
 CONFIG_PATH_ENV_VAR = "OH_CONNECT_CONFIG"
@@ -95,6 +98,11 @@ class EnvironmentConfig(_ConfigModel):
 class ConnectConfig(_ConfigModel):
     schema_version: int = 1
     environments: Annotated[list[EnvironmentConfig], Field(min_length=1)]
+    #: Remote transport settings, validated into ``HttpSettings`` after load.
+    #: Typed loosely here so the config model itself needs no HTTP import; the
+    #: Starlette/uvicorn stack is imported only when a ``server:`` section is
+    #: actually present.
+    server: Any = None
 
     @field_validator("schema_version")
     @classmethod
@@ -107,9 +115,18 @@ class ConnectConfig(_ConfigModel):
 class LoadedConfig:
     """Configuration plus the credentials resolved for this process."""
 
-    def __init__(self, environments: tuple[Environment, ...], credentials: dict[str, str]) -> None:
+    def __init__(
+        self,
+        environments: tuple[Environment, ...],
+        credentials: dict[str, str],
+        http: HttpSettings | None = None,
+    ) -> None:
         self.environments = environments
         self._credentials = credentials
+        #: Remote transport settings, or ``None`` when the config declares no
+        #: ``server:`` section. Selection of the transport is still explicit on
+        #: the command line; this only carries the settings to use if chosen.
+        self.http = http
 
     def credential_for(self, environment: Environment) -> str | None:
         """Return the token for an environment, or ``None`` when it needs none."""
@@ -162,7 +179,26 @@ def load_config(
         for entry in config.environments
         if entry.credential_env_var and entry.credential_env_var in environ
     }
-    return LoadedConfig(environments, credentials)
+    http = _load_http_settings(config.server, resolved_path)
+    return LoadedConfig(environments, credentials, http)
+
+
+def _load_http_settings(raw: Any, path: Path) -> HttpSettings | None:
+    """Validate the optional ``server:`` section, or ``None`` when absent."""
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        raise ConfigurationError(f"config file {path} has a 'server' section that is not a mapping")
+    # Deferred so a stdio-only deployment never pays to import uvicorn and
+    # starlette just to read its configuration.
+    from openhands_connect.remote import HttpSettings
+
+    try:
+        return HttpSettings.model_validate(raw)
+    except ValidationError as exc:
+        raise ConfigurationError(
+            f"config file {path} has an invalid 'server' section:\n{_format_validation_error(exc)}"
+        ) from exc
 
 
 def _format_validation_error(exc: ValidationError) -> str:

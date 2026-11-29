@@ -43,6 +43,160 @@ Loopback detection parses the address rather than matching text, so a lookalike 
 
 This is enforced by the bridge on its own configuration. It is not a sandbox: the bridge cannot make the upstream server safer than it is, and cannot prevent an operator from reaching that server by other means.
 
+## Serving remote clients (Streamable HTTP)
+
+`--transport http` puts the bridge itself on the network. Because a reachable
+gateway can start autonomous agents, it is denied by default rather than
+permitted by default.
+
+### Fail-closed startup
+
+A bind to a non-loopback address with no configured credential is refused
+**before the socket opens**:
+
+```
+http transport bound to '0.0.0.0' requires a bearer token: set
+'server.auth_token_env_var' in the config and export that variable, or bind to a
+loopback address such as 127.0.0.1
+```
+
+Declaring `server.auth_token_env_var` at all means a credential is expected, so
+it is also enforced on loopback — a developer who configured auth does not
+silently get an anonymous server because the address happened to be local.
+
+Verified against the installed binary, not just in unit tests:
+
+| Configuration | Result |
+| --- | --- |
+| `host: 0.0.0.0`, no token | exits non-zero with the message above |
+| `host: 0.0.0.0` + token | serves; unauthenticated `/mcp` is `401`; `/healthz` is `200` |
+| `host: 127.0.0.1`, no token | serves anonymously (development) |
+
+### What is enforced on every request
+
+- **Bearer authentication.** Constant-time comparison (`hmac.compare_digest`).
+  A token shorter than `MIN_BEARER_TOKEN_LENGTH` is refused at construction, so
+  a guessable secret fails at startup rather than quietly protecting nothing.
+- **DNS-rebinding protection.** A request whose `Host` header is neither the
+  configured public host, the bind address, nor loopback is rejected (`421`).
+  This stops a hostile page from pointing a name it controls at the server and
+  driving it from a browser that can reach loopback.
+- **Rate limiting.** Per-client, to bound the cost of an agent-starting
+  endpoint being hammered. The budget is keyed on the TCP peer address, *not* on
+  `X-Forwarded-For`, unless the operator explicitly opts into proxy trust (see
+  below) — otherwise a client that can reach the port would rotate the header
+  and reset its own budget.
+- **Forwarded headers are not trusted by default.** `X-Forwarded-Proto`,
+  `X-Forwarded-For`, and `X-Real-IP` are ignored unless
+  `trust_forwarded_proto: true` **and** `trusted_proxy_ips` names the proxy
+  address(es). Turning the flag on without naming a proxy is refused at load
+  time, because uvicorn's own "trust the direct peer" default is precisely the
+  spoofing case. This was a real bypass: with the old default, five requests
+  with a rotating `X-Forwarded-For` were all admitted under a 2/min limit.
+  A regression test now drives the production uvicorn config on a real socket
+  and asserts the third request is `429`.
+- A present `Origin` header that is not a configured origin is rejected
+  (`403`), so a browser page on another site cannot drive the server even if it
+  can reach the port. Non-browser clients send no `Origin` and are unaffected.
+- **A public URL must be `https`.** A plaintext `public_base_url` on a
+  non-loopback host is refused, for the same reason a plaintext upstream is:
+  the bearer token would cross the wire in clear text.
+
+### The health route is intentionally unauthenticated
+
+A load balancer or container orchestrator cannot present a credential, so
+`/healthz` answers without one. It therefore discloses only liveness and the
+transport/auth *mode* — never an environment id, a version, or whether a
+credential is present. A test asserts that it leaks no configuration.
+
+## Deployment
+
+`Dockerfile` and `docker-compose.example.yml` describe the reference deployment.
+The controls that matter, and why:
+
+- **Non-root, fixed uid.** A bridge that can start an agent must not also be
+  able to rewrite its own code.
+- **No secret in the image.** No credential is baked in and none is declared as
+  `ENV`, so nothing secret appears in image layers or `docker history`. The
+  bearer token and each session key are read from the process environment at
+  call time. `.dockerignore` excludes `config/`, `.env*`, and key files so a
+  build cannot absorb a real operator configuration.
+- **Configuration is mounted read-only**, not copied: environments and bind
+  settings differ per deployment and must not be frozen into an image.
+- **The published port is bound to host loopback** in the compose example.
+  Reaching it from anywhere else requires a TLS-terminating ingress or a
+  tunnel, both of which terminate authentication before requests arrive.
+- **`read_only` root filesystem, `cap_drop: ALL`,
+  `no-new-privileges`** in the compose example, with a small `tmpfs` for the
+  temp directory.
+
+The container binds `0.0.0.0` *inside* its own namespace on purpose — that is
+how a container accepts traffic. The bearer requirement above is what makes
+that bind safe, which is why publishing the port without a token is impossible
+rather than merely discouraged.
+
+**Status: built and exercised as a running container.** Docker 29.9.2 with
+`python:3.13-slim`, image ~267 MB. The following were observed on the running
+container rather than inferred:
+
+| Property | Evidence |
+| --- | --- |
+| Non-root | `id` reports `uid=10001(connect)`, no supplementary groups |
+| Fail-closed, no config | `exit 2`, `config file not found: /etc/openhands-connect/environments.yaml` |
+| Fail-closed, routable bind without token | `exit 2`, refuses to start |
+| Health endpoint | `GET /healthz` → `200`, body names no environment, host, or version of upstream |
+| Unauthenticated MCP call | `401` |
+| Wrong bearer token | `401` |
+| Foreign `Host` header (DNS rebinding) | `421 Misdirected Request` |
+| Foreign `Origin` header | `403`; same-origin and absent `Origin` accepted |
+| Spoofed `X-Forwarded-For` (rotating) | ignored by default; limiter still reaches `429` (real-socket test) |
+| 2 MB request body | `413` |
+| 125 requests against a 120/min budget | first 120 admitted, then `429` |
+| Graceful shutdown (`SIGTERM`) | lifespan teardown logged, `exit 0` |
+| Audit log | written, contains neither the bearer token nor the upstream credential |
+| No baked secrets | image env carries no credential; `GPG_KEY` is the public python-image key |
+
+**Two defects were found by running it, not by reading it**, and both are fixed
+and covered by mutation-checked tests:
+
+1. `OH_CONNECT_HTTP_PORT` was advertised by the Dockerfile ENV and probed by the
+   healthcheck, but the application never read it. Starting the container on a
+   different port made it bind one port while the healthcheck probed another, so
+   a perfectly healthy container reported `unhealthy`. The variable is now
+   honoured with `--port` > `OH_CONNECT_HTTP_PORT` > config-file precedence, and
+   the image no longer passes `--port` in `CMD` (a flag would outrank the
+   variable and reintroduce the same split).
+2. Every successful `create_task` audit row recorded `task_id: null`, because the
+   id was only accepted if known before the call. The audit trail could not
+   answer "which task did the bridge start". The created task's id is now filled
+   in from the result.
+
+**Still unverified:** the image is not built in CI (the hosted workflow has no
+container build), so a specific digest is not reproducible from the repository;
+and no TLS-terminating ingress has been exercised in front of it. A *full task
+lifecycle through the container* against an Agent Server was also not possible
+in the validation environment: Docker Desktop on macOS does not route a container
+to the host's loopback, and the bridge correctly refuses plaintext `http` to any
+non-loopback host — so a container run with `base_url: http://host.docker.internal:18000`
+exits with the plaintext-to-remote refusal, which is the control working. The
+container was validated for MCP handshake, tool discovery, the `401` boundary,
+and environment listing; the full lifecycle was validated against the same
+server reached directly. A real deployment names an `https://` Agent Server.
+
+**Audit limitation, stated rather than papered over:** every audit event records
+`principal: "local"`. With a single shared bearer token there is no per-caller
+identity to record, so the trail attributes operations to the bridge, not to a
+person. A deployment that needs per-caller attribution must put an authenticating
+proxy in front and forward a verified identity; the bridge does not invent one.
+
+## ChatGPT and other cloud clients
+
+ChatGPT cannot reach `localhost`, a LAN address, or an SSH forward, and its
+custom-connector UI accepts OAuth or no authentication — not a static bearer
+token. Reaching it needs OpenAI's Secure MCP Tunnel or a public HTTPS ingress.
+See `docs/CHATGPT-INTEGRATION.md`; that document is explicit about which parts
+are verified and which are not.
+
 ## Logging
 
 Audit logs should prefer metadata (environment ID, task ID, action, result, timestamp) over raw task prompts or outputs. Any payload logging must be explicitly configured and redacted.

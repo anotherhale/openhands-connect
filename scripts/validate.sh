@@ -29,8 +29,8 @@ step() {
   fi
 }
 
-step "ruff lint" uv run ruff check src/
-step "ruff format check" uv run ruff format --check src/
+step "ruff lint" uv run ruff check src/ scripts/
+step "ruff format check" uv run ruff format --check src/ scripts/
 step "mypy (strict)" uv run mypy
 step "pytest" uv run pytest -m "not integration"
 

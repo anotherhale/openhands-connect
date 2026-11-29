@@ -10,6 +10,8 @@ from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
 from typing import Any
 
+from mcp.server.auth.provider import TokenVerifier
+from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver import MCPServer
 
 from openhands_connect.mcp_server.tools import (
@@ -34,7 +36,19 @@ _EXECUTION_WARNING = (
 )
 
 
-def build_server(service: ConnectService) -> MCPServer:
+def build_server(
+    service: ConnectService,
+    *,
+    auth: AuthSettings | None = None,
+    token_verifier: TokenVerifier | None = None,
+) -> MCPServer:
+    """Assemble the tool surface.
+
+    ``auth``/``token_verifier`` are supplied only by the HTTP transport: the MCP
+    SDK binds bearer enforcement into the server object at construction, so a
+    stdio server (the default) passes neither and stays anonymous, exactly as
+    before.
+    """
     tools = MCPTools(service)
 
     @asynccontextmanager
@@ -54,6 +68,8 @@ def build_server(service: ConnectService) -> MCPServer:
         name=SERVER_NAME,
         version=SERVER_VERSION,
         lifespan=lifespan,
+        auth=auth,
+        token_verifier=token_verifier,
         instructions=(
             "Bridge to explicitly configured OpenHands execution environments. "
             "Call list_environments first, then pass an environment_id to every "
