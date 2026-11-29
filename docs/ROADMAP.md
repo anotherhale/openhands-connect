@@ -46,12 +46,22 @@ Delivered across PRs #4, #10, #11, #13 and #14.
   trusted `X-Forwarded-For` from loopback). A regression test drives the
   production uvicorn config on a real socket. See
   [ADR 0003](adr/0003-remote-transport-and-auth.md).
-- [ ] Secure relay/tunnel design and implementation if needed.
-  Blocked on credentials that do not exist in the validation environment.
-  Requirement analysis is complete and recorded in
-  [CHATGPT-INTEGRATION.md](CHATGPT-INTEGRATION.md): OpenAI Secure MCP Tunnel
-  needs a `tunnel_id` and `CONTROL_PLANE_API_KEY`; a public ingress needs an
-  HTTPS endpoint. Neither is provisioned here, so no tunnel claim is made.
+- [x] Public-internet ingress for the bridge, evaluated and verified (R19).
+  The bridge binds `127.0.0.1` only and a TLS terminator publishes an `https://`
+  origin. R18 used `tailscale serve`, which is **tailnet-only** — a trusted
+  certificate, but not reachable from the internet. R19 switched to
+  **`tailscale funnel`** and proved reachability from outside the tailnet
+  (third-party nodes in three countries got `HTTP 200`; a client pinned to the
+  public ingress IP completed the full OAuth + MCP + Agent Server workflow with
+  all security negatives holding). The Agent Server and the raw bridge port stay
+  unreachable from the internet. See
+  [CHATGPT-INTEGRATION.md](CHATGPT-INTEGRATION.md) and
+  [DEPLOYMENT.md](DEPLOYMENT.md).
+- [ ] OpenAI Secure MCP Tunnel integration (optional, alternative ingress).
+  Blocked on credentials that do not exist in the validation environment: it
+  needs a `tunnel_id` and `CONTROL_PLANE_API_KEY`. This is one way to reach a
+  private Agent Server without a public ingress; the public-ingress path above
+  already works and is verified, so this is optional rather than blocking.
 - [x] OAuth authorization-server mode for ChatGPT. The bridge is now its own
   OAuth 2.1 authorization server when `server.oauth_enabled` is set: it serves
   RFC 8414 authorization-server metadata and RFC 9728 protected-resource
