@@ -52,10 +52,17 @@ Delivered across PRs #4, #10, #11, #13 and #14.
   [CHATGPT-INTEGRATION.md](CHATGPT-INTEGRATION.md): OpenAI Secure MCP Tunnel
   needs a `tunnel_id` and `CONTROL_PLANE_API_KEY`; a public ingress needs an
   HTTPS endpoint. Neither is provisioned here, so no tunnel claim is made.
-- [ ] OAuth authorization-server mode for ChatGPT. The MCP SDK supplies
-  `create_auth_routes` and the `OAuthAuthorizationServerProvider` protocol, so
-  this is bounded work rather than a rewrite. It is gated on a consent design —
-  an auto-approving `authorize` would be authentication theatre — see
+- [x] OAuth authorization-server mode for ChatGPT. The bridge is now its own
+  OAuth 2.1 authorization server when `server.oauth_enabled` is set: it serves
+  RFC 8414 authorization-server metadata and RFC 9728 protected-resource
+  metadata, supports dynamic client registration for public (`none`) clients,
+  requires PKCE (S256), and gates the authorization step on an operator-issued
+  pairing code that is never sent to the client. Approval is decided in the
+  provider, so an auto-approving `authorize` cannot happen even if the consent
+  middleware were removed — see `src/openhands_connect/oauth.py` and
+  `test_oauth_authorization_server.py`. Verified live end to end (the whole flow
+  plus a real task) with `scripts/e2e_deployed.py --auth oauth`. See
+  [CHATGPT-INTEGRATION.md](CHATGPT-INTEGRATION.md) and
   [ADR 0003](adr/0003-remote-transport-and-auth.md).
 - [ ] Credential-provider abstraction.
 

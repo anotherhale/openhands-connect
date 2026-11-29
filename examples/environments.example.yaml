@@ -71,7 +71,17 @@ environments:
 # Setting it also extends the accepted Host headers (DNS-rebinding protection)
 # to that hostname, which is required behind a tunnel or reverse proxy.
 #
-# ChatGPT cannot use a static bearer token; see docs/CHATGPT-INTEGRATION.md.
+# ChatGPT cannot use a static bearer token; it performs OAuth. To let it
+# connect, enable OAuth mode instead of the bearer token above. The bridge then
+# becomes its own OAuth 2.1 authorization server. `public_base_url` is required
+# and `oauth_pairing_code_env_var` must name a variable holding a non-empty
+# operator pairing code (the consent secret you paste into the ChatGPT flow; it
+# is never sent to the client). See docs/CHATGPT-INTEGRATION.md.
+#
+#   OAuth mode (mutually exclusive with auth_token_env_var):
+#   oauth_enabled: true
+#   oauth_pairing_code_env_var: OH_CONNECT_PAIRING_CODE
+#   oauth_access_token_ttl_seconds: 3600   # optional, 60..86400
 # ---------------------------------------------------------------------------
 # server:
 #   host: 127.0.0.1

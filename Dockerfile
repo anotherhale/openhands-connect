@@ -2,11 +2,16 @@
 #
 # STATUS: built and exercised locally (Docker 29.9.2, python:3.13-slim). Verified
 # as a running container: starts non-root (uid 10001), fails closed with exit 2
-# when no bearer token is configured on a routable bind, serves /healthz
-# unauthenticated, 401s an unauthenticated MCP initialize, and completes a real
-# MCP task lifecycle against a live Agent Server. NOT built in CI — there is no
-# container build in the hosted workflow, so rebuild locally before relying on a
-# specific digest.
+# when no credential is configured on a routable bind, serves /healthz
+# unauthenticated, 401s an unauthenticated MCP initialize with a resource-metadata
+# hint, and completes the OAuth credential path (discovery -> registration ->
+# consent -> token -> initialize -> tools/list) in `oauth_enabled` mode. A real
+# task lifecycle against a live Agent Server was verified with the bridge run
+# directly on the host (bearer and OAuth modes); the *containerised* task run is
+# not possible here because Docker Desktop on macOS does not route a container to
+# the host's loopback Agent Server and the bridge correctly refuses plaintext
+# http to a non-loopback host. NOT built in CI — there is no container build in
+# the hosted workflow, so rebuild locally before relying on a specific digest.
 #
 # Design notes:
 # * Two stages, so the runtime image carries no build toolchain.

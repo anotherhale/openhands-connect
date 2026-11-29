@@ -156,6 +156,21 @@ container rather than inferred:
 | Audit log | written, contains neither the bearer token nor the upstream credential |
 | No baked secrets | image env carries no credential; `GPG_KEY` is the public python-image key |
 
+OAuth-mode checks, run against a live bridge on `127.0.0.1:8790` in front of a
+live Agent Server (the flow `scripts/e2e_deployed.py --auth oauth` performs):
+
+| Property | Evidence |
+| --- | --- |
+| Authorization-server metadata (RFC 8414) | `GET /.well-known/oauth-authorization-server` → `200`, issuer/authorize/token/register advertised, `S256` present |
+| Protected-resource metadata (RFC 9728) | `GET /.well-known/oauth-protected-resource/mcp` → `200`, `resource` == endpoint |
+| 401 carries discovery hint | `WWW-Authenticate` includes `resource_metadata=` |
+| Public-client registration | `POST /register` → `201`, `token_endpoint_auth_method: none`, no secret |
+| Consent required | `GET /authorize` → `200` consent form; no redirect, no code |
+| Wrong pairing code | consent POST → `401` (constant-time compare) |
+| Full grant | consent → code → `/token` → `200` `Bearer`, `expires_in=3600`, refresh token |
+| Access token works | `initialize` + `tools/list` + a real task over the token (task `3f60404c`, `running -> completed`) |
+| No secret leakage | pairing code and upstream key absent from bridge log and evidence JSON |
+
 **Two defects were found by running it, not by reading it**, and both are fixed
 and covered by mutation-checked tests:
 
@@ -193,9 +208,46 @@ proxy in front and forward a verified identity; the bridge does not invent one.
 
 ChatGPT cannot reach `localhost`, a LAN address, or an SSH forward, and its
 custom-connector UI accepts OAuth or no authentication — not a static bearer
-token. Reaching it needs OpenAI's Secure MCP Tunnel or a public HTTPS ingress.
-See `docs/CHATGPT-INTEGRATION.md`; that document is explicit about which parts
-are verified and which are not.
+token. The bridge therefore ships an OAuth 2.1 authorization-server mode
+(`server.oauth_enabled`) that ChatGPT can complete, and it still needs a public
+HTTPS endpoint or OpenAI's Secure MCP Tunnel for reachability. See
+`docs/CHATGPT-INTEGRATION.md`; that document is explicit about which parts are
+verified and which are not.
+
+### OAuth mode: what the security model rests on
+
+The authorization server exists to let a cloud client authenticate *without* a
+pre-shared secret. Its safety comes from four properties, each covered by a test
+that fails if the property is removed:
+
+1. **Consent is a real decision, made in the provider.** `authorize` refuses
+   unless the request carries a single-use approval token that the operator
+   minted by presenting a pairing code (`OH_CONNECT_PAIRING_CODE`) out of band.
+   The pairing code never travels to the client; only the approval token does,
+   and only once. A test drives `authorize` directly with no approval and asserts
+   `access_denied`, so removing the consent middleware cannot silently turn the
+   bridge into an auto-approving server.
+2. **PKCE is mandatory.** A token request without a `code_challenge` is refused
+   with `invalid_request`; the SDK verifies the verifier against the stored
+   challenge and a wrong verifier yields `invalid_grant`.
+3. **Codes and refresh tokens are single-use.** An authorization code is deleted
+   on exchange and a refresh token rotates on use, so replaying either yields
+   `invalid_grant`.
+4. **Tokens are scoped to this resource.** An access token is bound to
+   `public_base_url` + `mcp_path`; a token loaded for a different resource is
+   rejected, so a token from one deployment cannot be replayed against another.
+
+The client's own `state` round-trips verbatim through the consent step (only the
+internal approval suffix is stripped), so a connector's CSRF check holds. This
+was a real defect found while running the live flow, not by reading the code:
+the fix and its regression test are in `oauth.py` /
+`test_client_state_round_trips_through_consent`.
+
+The pairing code, bearer token, and upstream credential are all read from the
+process environment at call time and never written to a config file, log, or the
+evidence JSON. Rate limiting, `Host`/`Origin` validation, forwarded-header trust,
+and the request-size cap apply in OAuth mode exactly as in bearer mode, because
+they sit in front of the auth layer.
 
 ## Logging
 
