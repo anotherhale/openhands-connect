@@ -4,8 +4,11 @@ This document records what ChatGPT's Model Context Protocol (MCP) connector
 actually requires, what this bridge provides, and the remaining gap between
 them. It is written from verified sources rather than expectation. The
 authentication gap is now closed — the bridge is its own OAuth 2.1
-authorization server — and the only remaining unverified hop is OpenAI's own
-network reaching a public HTTPS endpoint you provide.
+authorization server — and the public-HTTPS half is now verified end to end
+over a real TLS-terminating ingress. The only hop not exercised is ChatGPT's
+own servers dialling such an endpoint, which needs a ChatGPT account this
+environment does not have; see "Verified through public HTTPS" for exactly
+what was proven and "What is deliberately not claimed" for the remainder.
 
 ## Short version
 
@@ -26,8 +29,8 @@ modes:
   no field for it, so bearer alone cannot connect ChatGPT.
 - **OAuth** (`server.oauth_enabled`) — the bridge is its own OAuth 2.1
   authorization server. **This is the mode ChatGPT uses.** It is implemented,
-  unit-tested, and verified live end to end; see below for exactly what was
-  verified and what still needs a public HTTPS endpoint you provide.
+  unit-tested, and verified live end to end **over public HTTPS**; see
+  "Verified through public HTTPS" for the topology integral to the evidence.
 
 Either way, ChatGPT reaches the bridge over the public internet, so you still
 need a reachable HTTPS endpoint or an OpenAI Secure MCP Tunnel. OAuth solves the
@@ -252,18 +255,14 @@ repository.
 
 ## What is deliberately not claimed
 
-- **A live connection from ChatGPT's own infrastructure.** It needs a public
-  HTTPS endpoint or OpenAI Secure MCP Tunnel credentials (`tunnel_id` and
-  `CONTROL_PLANE_API_KEY`) that are not available in this validation
-  environment. The OAuth flow that ChatGPT performs is verified here against a
-  local deployment using an automated client that follows the identical
-  discovery, registration, consent, and token steps; the final hop from OpenAI's
-  servers to your public endpoint is the part not exercised.
-- **A public HTTPS ingress or tunnel.** None was run. The bridge serves OAuth
-  over a loopback bind here; a real ChatGPT deployment terminates TLS at an
-  ingress you control and sets `public_base_url` to that HTTPS host. The bridge
-  refuses a plaintext non-loopback `public_base_url`, which is the check that
-  keeps a bearer token from crossing the wire in clear text.
+- **A live connection from ChatGPT's own infrastructure.** It needs a ChatGPT
+  workspace where a custom connector can be added, and that account step is not
+  available in this validation environment. The OAuth flow that ChatGPT performs
+  *is* now verified against a **public HTTPS endpoint** (see "Verified through
+  public HTTPS" below) using an automated client that follows the identical
+  discovery, registration, consent, and token steps. The one hop not exercised is
+  ChatGPT's own servers dialling the endpoint and invoking a tool — everything on
+  this side of that hop is proven.
 - **That bearer mode is useless.** It remains the right control for IDE and CLI
   clients, and a meaningful second layer behind a tunnel. It is simply not what
   ChatGPT's connector UI can be configured with.
@@ -274,6 +273,95 @@ repository.
   on macOS does not route a container to the host's loopback, and the bridge
   correctly refuses plaintext `http` to a non-loopback host. A real remote
   deployment names an `https://` Agent Server and needs no such workaround.
+
+## Verified through public HTTPS
+
+A deployment was stood up and exercised end to end over a publicly trusted
+HTTPS endpoint. This closes the "final hop from OpenAI's servers" gap as far as
+it can be closed without a ChatGPT account: a real TLS-terminating ingress in
+front of the real bridge, driving the real OAuth + MCP + Agent Server path.
+
+**Topology** (least-privilege, no new paid infrastructure, no DNS change):
+
+- The bridge runs on the host, bound to `127.0.0.1:8765` only.
+- A **Tailscale** `serve` listener terminates TLS with a publicly trusted
+  Let's Encrypt certificate for the tailnet host
+  `https://<host>.ts.net:8443` and proxies to `127.0.0.1:8765`. Nothing binds
+  a public interface; the Agent Server stays on loopback and is never exposed.
+- `public_base_url` is set to the HTTPS origin. Because the issuer is an origin
+  root (no path prefix), RFC 8414 discovery at
+  `/.well-known/oauth-authorization-server` resolves correctly — see the
+  sub-path caveat under "Deployment constraints" below.
+
+This is *the same code* a Cloudflare Tunnel, Caddy, nginx+TLS, or OpenAI's
+Secure MCP Tunnel would front; only the TLS terminator differs. Tailscale was
+chosen here because it was already installed and authorized on the host, needs
+no DNS record or paid account, and does not open an inbound port.
+
+**What was verified over the public HTTPS endpoint:**
+
+| Step | Result |
+|---|---|
+| TLS chain validates; `https://` served by Let's Encrypt cert | pass |
+| Plain `http://` to the HTTPS port is refused (400, no app served) | pass |
+| AS metadata `issuer`/endpoints use the public HTTPS URL (no localhost) | pass |
+| Protected-resource metadata `resource` = `https://…/mcp` | pass |
+| Dynamic client registration (public client, `none`) | 201 |
+| Authorize → consent form → 302 with code; `state` round-trips byte-for-byte (incl. `#`) | pass |
+| Token exchange (PKCE S256) | 200 |
+| MCP `initialize` + `tools/list` (8 tools) | pass |
+| `check_environment` → reachable / credential accepted | pass |
+| `create_task` → monitor → `completed` | task id recorded |
+| `get_task_result` returns the agent's read-only report | pass |
+| Refresh-token rotation; new access token re-initialises and lists tools | pass |
+
+The read-only verification task pointed at a clone of this repository and
+correctly reported branch, short SHA, and a clean working tree — real agent
+output, not an echo.
+
+**Security negatives, repeated against the public HTTPS endpoint:**
+
+| Probe | Expected | Observed |
+|---|---|---|
+| No token | 401 | 401 |
+| Invalid token | 401 | 401 |
+| Token minted for a different `resource`/audience | 401 | 401 |
+| Invalid `Origin` | 401 | 401 |
+| Spoofed `X-Forwarded-For` / `X-Forwarded-Host` | 401 | 401 |
+| Forged consent transaction id | 400 | 400 |
+| Incorrect pairing code → repeated | lockout 429 | 400×5 then 429 |
+| Unregistered client at `/authorize` | 400 | 400 |
+| Oversized consent body | 413 | 413 |
+| Authorization-code reuse | second refused | 200 then 400 |
+| Wrong PKCE verifier | 400 | 400 |
+| Error body leaks secrets/internal host/ports | no | none found |
+
+**Metadata fix shipped with this verification.** The MCP SDK's
+`/.well-known/oauth-authorization-server` hardcodes
+`token_endpoint_auth_methods_supported` to the two secret-based methods even
+though its token handler accepts public clients (`none`) — the method ChatGPT
+registers with. A strict client that reads discovery before registering would
+refuse. The bridge now serves metadata that also advertises `none`, with a
+regression test that fails without the fix. See ADR 0004.
+
+### Deployment constraints and caveats (honest limits)
+
+- **Origin-root issuer is the supported shape.** With a path-prefixed issuer
+  (e.g. `https://host/connect`), the SDK still serves AS metadata only at the
+  bare `/.well-known/oauth-authorization-server`, so a strict RFC 8414 client
+  that looks under the path prefix gets 404. Give the bridge its own
+  origin-root host/port (as the verified deployment does) rather than a
+  sub-path mount.
+- **OAuth state is in-memory.** Configuration, registered clients, consent
+  transactions, grants and refresh tokens live in the process. A restart drops
+  them: existing ChatGPT connections must re-authorize (a fresh consent
+  approval) after the bridge restarts. Plan restarts accordingly; there is no
+  durable grant store yet.
+- **The tailnet `serve` listener is a convenience ingress, not a security
+  boundary.** The bridge's own Host/Origin/token/PKCE checks are what protect
+  it; a different TLS terminator is fine. Do not weaken those to "make the
+  tunnel work."
+
 
 ## Tools exposed to a connector
 

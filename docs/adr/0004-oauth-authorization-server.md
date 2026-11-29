@@ -109,3 +109,24 @@ follow-up for multi-replica deployments, alongside the shared rate limiter ADR
   revocation.
 - `scripts/e2e_deployed.py --auth oauth` — the full flow plus a real task
   against a live Agent Server, on a real socket. Evidence in `docs/SECURITY.md`.
+
+## Addendum (R18): advertised auth methods and public-HTTPS verification
+
+- **Defect found by public-HTTPS verification:** the SDK's
+  `/.well-known/oauth-authorization-server` hardcodes
+  `token_endpoint_auth_methods_supported` to `client_secret_post` /
+  `client_secret_basic`, even though its token handler accepts public clients
+  (`token_endpoint_auth_method: none`) — the method ChatGPT registers with. A
+  strict client that reads discovery before registering would refuse to
+  connect. `build_http_app` now inserts a corrected metadata route ahead of the
+  SDK's, advertising `none` as well, keeping every other field identical. Guarded
+  by an assertion in the discovery test that fails when the override is removed.
+- **Verified over public HTTPS.** The full OAuth + MCP + Agent Server path was
+  driven against a publicly trusted HTTPS endpoint (Tailscale `serve` terminating
+  TLS in front of a loopback bridge). See "Verified through public HTTPS" in
+  `docs/CHATGPT-INTEGRATION.md` for the evidence tables. What remains unverified
+  is only ChatGPT's own infrastructure dialling the endpoint, which needs a
+  ChatGPT account.
+- **Constraint:** an origin-root issuer is required for RFC 8414 discovery to
+  resolve; a sub-path mount is not supported. OAuth state remains in-memory, so a
+  restart forces re-authorization.

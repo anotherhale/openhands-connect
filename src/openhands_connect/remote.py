@@ -43,6 +43,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator, model_valida
 from starlette.applications import Starlette
 from starlette.requests import Request
 from starlette.responses import JSONResponse
+from starlette.routing import Route
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from openhands_connect.domain.errors import ConfigurationError
@@ -459,6 +460,50 @@ def build_oauth_provider(settings: HttpSettings, pairing_code: str | None) -> Co
     )
 
 
+def _public_client_metadata_route(settings: HttpSettings) -> Route:
+    """Serve authorization-server metadata that advertises public clients.
+
+    The SDK's own ``/.well-known/oauth-authorization-server`` hardcodes
+    ``token_endpoint_auth_methods_supported`` to the two secret-based methods.
+    Its token handler nevertheless accepts ``token_endpoint_auth_method: none``
+    (what ChatGPT's public client registers with), so the advertised list
+    understates what the server actually supports — a strict client that reads
+    the metadata first would refuse to register. Rather than fork the SDK, this
+    route is inserted ahead of it (Starlette matches in order) and re-emits the
+    same document with ``none`` added. Every other field is copied from the
+    SDK's published metadata so the two cannot drift.
+    """
+    from mcp.server.auth.routes import build_metadata, cors_middleware
+    from mcp.server.auth.settings import ClientRegistrationOptions, RevocationOptions
+    from pydantic import AnyHttpUrl
+
+    issuer = settings.public_base_url or f"http://{settings.host}:{settings.port}"
+    metadata = build_metadata(
+        issuer_url=AnyHttpUrl(issuer),
+        service_documentation_url=None,
+        client_registration_options=ClientRegistrationOptions(enabled=True, default_scopes=[]),
+        revocation_options=RevocationOptions(enabled=True),
+    )
+    document = metadata.model_dump(mode="json", exclude_none=True)
+    # AnyHttpUrl normalises a bare origin to a trailing slash; the SDK advertises
+    # the configured string verbatim, so restore it to keep the issuer identical
+    # to the URL clients were given (and to what the SDK's route would emit).
+    document["issuer"] = issuer
+    methods = ["none", *document.get("token_endpoint_auth_methods_supported", [])]
+    document["token_endpoint_auth_methods_supported"] = methods
+
+    async def metadata_endpoint(_request: Request) -> JSONResponse:
+        return JSONResponse(document, headers={"cache-control": "no-store"})
+
+    return Route(
+        "/.well-known/oauth-authorization-server",
+        # Reuse the SDK's CORS wrapper so a browser-based client (MCP Inspector)
+        # still gets the same headers the SDK's own metadata route would send.
+        endpoint=cors_middleware(metadata_endpoint, ["GET", "OPTIONS"]),
+        methods=["GET", "OPTIONS"],
+    )
+
+
 def build_http_app(
     server: MCPServer,
     settings: HttpSettings,
@@ -526,6 +571,11 @@ def build_http_app(
         )
 
     if settings.oauth_enabled and oauth_provider is not None:
+        # Insert ahead of the SDK's own metadata route (Starlette matches in
+        # registration order) so public clients such as ChatGPT see that
+        # `token_endpoint_auth_method: none` is supported, which the SDK's
+        # hardcoded metadata omits even though its token handler accepts it.
+        app.router.routes.insert(0, _public_client_metadata_route(settings))
         # The consent gate must wrap the whole app: it interposes on
         # GET /authorize (serving the approval form) and owns the form's POST
         # target. It passes every other request, including the SDK's own

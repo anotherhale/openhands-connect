@@ -146,21 +146,59 @@ shell history or the process list.
 
 ChatGPT (and other hosted clients) cannot reach loopback, a LAN address, or an
 SSH forward, and their connector UI accepts OAuth or no auth — not a static
-bearer token. Two topologies are viable. The OAuth half is implemented and
-verified locally; the reachability half (a tunnel or a public ingress) is not
-provisioned in the validation environment, so **no tunnel is claimed as
-verified** here.
+bearer token. Two topologies are viable, and **both are now exercised up to the
+boundary of a real ChatGPT account** (see "Verified ingress" below and
+[CHATGPT-INTEGRATION.md](CHATGPT-INTEGRATION.md) for the evidence tables).
 
-1. **OpenAI Secure MCP Tunnel (recommended).** OpenAI runs the public endpoint
-   and the tunnel client; you supply a `tunnel_id` and a
-   `CONTROL_PLANE_API_KEY`. This keeps the Agent Server private and avoids a
-   public ingress. Blocked on those credentials.
-2. **Public HTTPS ingress with OAuth.** Terminate TLS and let the bridge be the
-   OAuth 2.1 authorization server. **This is implemented** (`server.oauth_enabled`,
-   see below). It serves RFC 8414/9728 metadata, dynamic registration, PKCE, and
-   a consent gate on an operator pairing code; verified live end to end against a
-   local Agent Server. What remains unverified is only OpenAI's network reaching
-   your public HTTPS host — none is provisioned here.
+1. **OpenAI Secure MCP Tunnel.** OpenAI runs the public endpoint and the tunnel
+   client; you supply a `tunnel_id` and a `CONTROL_PLANE_API_KEY`. This keeps
+   the Agent Server private and needs no inbound port. Not run here — it needs
+   those OpenAI-side credentials.
+2. **Public HTTPS ingress with OAuth (verified here).** Terminate TLS at any
+   ingress you control and let the bridge be the OAuth 2.1 authorization server
+   (`server.oauth_enabled`, see below). It serves RFC 8414/9728 metadata,
+   dynamic registration, PKCE, and a consent gate on an operator pairing code.
+   This path was driven end to end over a **publicly trusted HTTPS endpoint**
+   with a real TLS terminator; see the verified recipe below.
+
+### Verified ingress: TLS-terminating proxy to a loopback bridge
+
+The verified deployment is the least-privilege shape that needs no DNS record,
+no paid account, and no inbound port:
+
+- The bridge binds `127.0.0.1:8765` only; the Agent Server stays on loopback and
+  is never published.
+- A TLS terminator publishes an `https://` origin in front of it with a
+  publicly trusted certificate. The verified terminator was **Tailscale
+  `serve`** (Let's Encrypt cert, outbound-only, no inbound port). Equivalent:
+  Caddy, nginx + certbot, or Cloudflare Tunnel. Only the terminator differs —
+  the bridge config and its security checks are identical.
+- `public_base_url` is that HTTPS **origin** (no path prefix — see the caveat
+  below).
+
+Tailscale `serve` recipe (replace the host with your tailnet name):
+
+```bash
+# Bridge on loopback only.
+OH_CONNECT_CONFIG=/etc/openhands-connect/environments.yaml \
+OH_CONNECT_PAIRING_CODE="$(python -c 'import secrets;print(secrets.token_urlsafe(24))')" \
+  openhands-connect --transport http            # binds 127.0.0.1:8765
+
+# Publish an HTTPS origin for it, proxying to loopback. Tailscale obtains a
+# publicly trusted cert automatically; nothing binds a public interface.
+tailscale serve --bg --https=8443 http://127.0.0.1:8765
+# -> https://<host>.<tailnet>.ts.net:8443  is now the public base URL
+```
+
+Set `server.public_base_url: https://<host>.<tailnet>.ts.net:8443` in the
+config to match. Do **not** put credentials in the URL or in the compose file;
+the pairing code comes from the environment.
+
+**Caveat — use an origin-root issuer.** The SDK serves authorization-server
+metadata only at `/.well-known/oauth-authorization-server` (no issuer-path
+prefix). A strict RFC 8414 client that looks under a path prefix gets `404`, so
+give the bridge its own host/port (or an origin-root vhost) rather than
+mounting it under a sub-path such as `https://host/connect`.
 
 Full comparison and the exact verified/unverified split are in
 [CHATGPT-INTEGRATION.md](CHATGPT-INTEGRATION.md).
