@@ -268,6 +268,28 @@ evidence JSON. Rate limiting, `Host`/`Origin` validation, forwarded-header trust
 and the request-size cap apply in OAuth mode exactly as in bearer mode, because
 they sit in front of the auth layer.
 
+### Re-verified over public HTTPS (R18)
+
+All six properties above, plus the negatives around them, were re-run against a
+**publicly trusted HTTPS endpoint** (a real TLS terminator in front of a loopback
+bridge) rather than only loopback, and held: no token / bad token / wrong-audience
+token / bad `Origin` / spoofed `X-Forwarded-*` all `401`; forged consent `400`;
+pairing lockout `429` after the failure budget; unregistered client `400`;
+oversized body `413`; code reuse and wrong PKCE `400`; and the error bodies
+carried no secret, internal host, or port. Token refresh and re-initialization
+worked through the same endpoint. The evidence tables are in
+`docs/CHATGPT-INTEGRATION.md`.
+
+Two deployment facts worth knowing, both documented rather than worked around:
+
+- **Discovery needs an origin-root issuer.** The SDK serves authorization-server
+  metadata at the bare `/.well-known/oauth-authorization-server`; a sub-path
+  mount does not resolve, so the bridge gets its own origin.
+- **OAuth state is in-memory.** A restart drops clients, consent transactions,
+  grants, and refresh tokens; a connected client must re-authorize afterward.
+  There is no durable grant store yet, and the docs say so rather than implying
+  otherwise.
+
 ## Logging
 
 Audit logs should prefer metadata (environment ID, task ID, action, result, timestamp) over raw task prompts or outputs. Any payload logging must be explicitly configured and redacted.

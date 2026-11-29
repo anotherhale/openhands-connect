@@ -189,6 +189,22 @@ def test_authorization_server_metadata_advertises_endpoints(harness: _OAuthHarne
     assert body["registration_endpoint"] == "http://127.0.0.1:8765/register"
     # ChatGPT refuses to proceed if S256 is not among the supported methods.
     assert "S256" in body["code_challenge_methods_supported"]
+    # ChatGPT registers as a public client (token_endpoint_auth_method: none),
+    # and the token endpoint accepts it, so the metadata must advertise it too.
+    # The MCP SDK hardcodes only the secret-based methods here; without the
+    # override a strict client that reads discovery before registering refuses.
+    assert "none" in body["token_endpoint_auth_methods_supported"]
+
+
+def test_metadata_endpoint_is_cors_readable(harness: _OAuthHarness) -> None:
+    # Browser-based clients (MCP Inspector) fetch discovery cross-origin, so the
+    # replacement metadata route must keep the SDK's permissive CORS header.
+    with harness.client() as client:
+        response = client.get(
+            "/.well-known/oauth-authorization-server", headers={"Origin": "https://inspector.test"}
+        )
+    assert response.status_code == 200
+    assert response.headers.get("access-control-allow-origin") == "*"
 
 
 def test_protected_resource_metadata_points_at_this_server(harness: _OAuthHarness) -> None:
