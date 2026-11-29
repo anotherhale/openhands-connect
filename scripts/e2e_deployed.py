@@ -117,6 +117,17 @@ def _pkce() -> tuple[str, str]:
     return verifier, challenge
 
 
+def _extract_txn(html: str) -> str:
+    """Pull the opaque transaction id the consent form embeds (name="txn")."""
+    marker = 'name="txn" value="'
+    start = html.find(marker)
+    if start < 0:
+        return ""
+    start += len(marker)
+    end = html.find('"', start)
+    return html[start:end]
+
+
 async def obtain_oauth_token(url: str, pairing_code: str, reporter: Reporter) -> str:
     """Run the OAuth 2.1 flow a ChatGPT connector performs and return a token.
 
@@ -210,7 +221,7 @@ async def obtain_oauth_token(url: str, pairing_code: str, reporter: Reporter) ->
 
         consent = await client.post(
             f"{origin}{CONSENT_PATH}",
-            data={"request_query": authorize_query, "pairing_code": pairing_code},
+            data={"txn": _extract_txn(form.text), "pairing_code": pairing_code},
         )
         reporter.step(
             "oauth: consent accepted",

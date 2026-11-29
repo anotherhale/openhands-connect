@@ -217,31 +217,50 @@ verified and which are not.
 ### OAuth mode: what the security model rests on
 
 The authorization server exists to let a cloud client authenticate *without* a
-pre-shared secret. Its safety comes from four properties, each covered by a test
+pre-shared secret. Its safety comes from six properties, each covered by a test
 that fails if the property is removed:
 
-1. **Consent is a real decision, made in the provider.** `authorize` refuses
-   unless the request carries a single-use approval token that the operator
-   minted by presenting a pairing code (`OH_CONNECT_PAIRING_CODE`) out of band.
-   The pairing code never travels to the client; only the approval token does,
-   and only once. A test drives `authorize` directly with no approval and asserts
-   `access_denied`, so removing the consent middleware cannot silently turn the
-   bridge into an auto-approving server.
-2. **PKCE is mandatory.** A token request without a `code_challenge` is refused
+1. **Consent is a real decision, made in the provider, and bound to one request.**
+   `authorize` refuses unless the request carries a single-use approval that the
+   operator minted by presenting a pairing code (`OH_CONNECT_PAIRING_CODE`) out
+   of band. The pairing code never travels to the client; only the approval
+   handle does, and only once. A test drives `authorize` directly with no
+   approval and asserts `access_denied`, so removing the consent middleware
+   cannot silently turn the bridge into an auto-approving server.
+2. **The approval is bound to the exact request the operator saw.** The consent
+   form embeds only an opaque transaction id — never the client-controlled
+   authorize query — and the server holds the request itself. On completion the
+   provider recomputes the transaction from the parameters the SDK parsed and
+   requires an exact match on client, redirect URI, resource, PKCE challenge, and
+   client `state`; any difference is `access_denied`. So a tampered hidden field
+   can only name a transaction that does not exist, and an approval for one
+   request cannot be reused to complete a different one (a real HIGH-severity
+   defect found in review and fixed; see `test_approval_rejected_when_bound_parameter_changes`).
+3. **PKCE is mandatory.** A token request without a `code_challenge` is refused
    with `invalid_request`; the SDK verifies the verifier against the stored
    challenge and a wrong verifier yields `invalid_grant`.
-3. **Codes and refresh tokens are single-use.** An authorization code is deleted
-   on exchange and a refresh token rotates on use, so replaying either yields
-   `invalid_grant`.
-4. **Tokens are scoped to this resource.** An access token is bound to
+4. **Codes and refresh tokens are single-use, and rotation is scoped.** An
+   authorization code is deleted on exchange and a refresh token rotates on use,
+   so replaying either yields `invalid_grant`. Rotation revokes only the access
+   token paired with the presented refresh token — a second, independently
+   issued grant for the same client (e.g. another device) keeps working, rather
+   than every token for the client being killed.
+5. **The consent and authorize surfaces are resource-bounded.** The consent form
+   body is read incrementally and refused above a small cap (16 KiB, `413`);
+   repeated wrong pairing codes count against a per-client, time-windowed budget
+   that imposes a temporary `429` lockout, so neither the form nor the code can
+   be used for unbounded work or password grinding.
+6. **Tokens are scoped to this resource.** An access token is bound to
    `public_base_url` + `mcp_path`; a token loaded for a different resource is
    rejected, so a token from one deployment cannot be replayed against another.
 
-The client's own `state` round-trips verbatim through the consent step (only the
-internal approval suffix is stripped), so a connector's CSRF check holds. This
-was a real defect found while running the live flow, not by reading the code:
-the fix and its regression test are in `oauth.py` /
-`test_client_state_round_trips_through_consent`.
+The client's own `state` round-trips verbatim through the consent step — an
+opaque approval handle is carried in an internal suffix that is stripped before
+the callback, and `#`-bearing states are matched by probing for a *live* handle
+rather than by string shape. A connector's CSRF check therefore holds for any
+state value. This was a real defect found while running the live flow, not by
+reading the code: the fix and its regression test are in `oauth.py` /
+`test_client_state_is_returned_byte_for_byte`.
 
 The pairing code, bearer token, and upstream credential are all read from the
 process environment at call time and never written to a config file, log, or the

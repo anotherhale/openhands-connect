@@ -37,6 +37,17 @@ Removing the consent middleware cannot silently turn the bridge into an
 auto-approving server; a provider-level test drives `authorize` with no approval
 and asserts `access_denied`.
 
+The approval is also **bound to the one request the operator saw**. The consent
+form embeds only an opaque transaction id; the server holds the request itself,
+and on completion the provider requires the SDK-parsed parameters to match the
+approved transaction field-for-field (client, redirect URI, resource, PKCE
+challenge, state). This closes a HIGH-severity gap where a form that carried the
+client-controlled authorize query in a hidden field let the operator approve a
+different transaction than the one displayed. The client's `state` is returned
+byte-for-byte; the internal approval suffix is matched by probing for a live
+handle, not by looking for `#`, so a state that legitimately contains `#` still
+round-trips.
+
 Rejected alternatives:
 
 - **Auto-approve.** Forbidden by the charter and ADR 0001; it is not
