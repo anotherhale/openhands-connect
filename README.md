@@ -163,8 +163,9 @@ Two behaviours are worth knowing before exposing it:
 - **ChatGPT needs OAuth, not a bearer token.** Its custom connectors accept
   OAuth or no authentication, never a static token, and it cannot reach a
   loopback or SSH-forwarded address. Set `server.oauth_enabled: true` to make the
-  bridge its own OAuth 2.1 authorization server (verified live end to end), then
-  front it with a public HTTPS endpoint or OpenAI's Secure MCP Tunnel. See
+  bridge its own OAuth 2.1 authorization server (verified live end to end,
+  including over a public-internet origin), then front it with a public HTTPS
+  endpoint or OpenAI's Secure MCP Tunnel. See
   [docs/CHATGPT-INTEGRATION.md](docs/CHATGPT-INTEGRATION.md) for the exact
   configuration and precisely what is verified.
 

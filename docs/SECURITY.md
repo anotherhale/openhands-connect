@@ -268,17 +268,27 @@ evidence JSON. Rate limiting, `Host`/`Origin` validation, forwarded-header trust
 and the request-size cap apply in OAuth mode exactly as in bearer mode, because
 they sit in front of the auth layer.
 
-### Re-verified over public HTTPS (R18)
+### Re-verified over HTTPS (R18, tailnet) and public internet (R19)
 
 All six properties above, plus the negatives around them, were re-run against a
-**publicly trusted HTTPS endpoint** (a real TLS terminator in front of a loopback
-bridge) rather than only loopback, and held: no token / bad token / wrong-audience
-token / bad `Origin` / spoofed `X-Forwarded-*` all `401`; forged consent `400`;
-pairing lockout `429` after the failure budget; unregistered client `400`;
-oversized body `413`; code reuse and wrong PKCE `400`; and the error bodies
-carried no secret, internal host, or port. Token refresh and re-initialization
-worked through the same endpoint. The evidence tables are in
-`docs/CHATGPT-INTEGRATION.md`.
+real TLS-terminating ingress in front of a loopback bridge rather than only
+loopback, and held: no token / bad token / wrong-audience token / bad `Origin` /
+spoofed `X-Forwarded-*` all `401`; forged consent `400`; pairing lockout `429`
+after the failure budget; unregistered client `400`; oversized body `413`; code
+reuse and wrong PKCE `400`; and the error bodies carried no secret, internal
+host, or port. Token refresh and re-initialization worked through the same
+endpoint. The evidence tables are in `docs/CHATGPT-INTEGRATION.md`.
+
+R18 ran this over a **tailnet-restricted** `tailscale serve` origin (a publicly
+trusted certificate, but not reachable from the internet). **R19 repeated the
+whole set over a public `tailscale funnel` origin and proved reachability from
+outside the tailnet** — third-party nodes in Indonesia, India and Iran each got
+`HTTP 200` from the public ingress IPs, and a client pinned to that IP completed
+the full OAuth + MCP + Agent Server workflow (22/22) with all 13 security
+negatives holding. Critically, public exposure did **not** widen the blast
+radius: only the `:8443` HTTPS origin is funneled; the Agent Server (`:18000`)
+and the raw bridge (`:8765`) were refused from the public IPs. See
+"Public-internet verification (R19)" in `docs/CHATGPT-INTEGRATION.md`.
 
 Two deployment facts worth knowing, both documented rather than worked around:
 

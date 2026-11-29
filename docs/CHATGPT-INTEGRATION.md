@@ -4,11 +4,13 @@ This document records what ChatGPT's Model Context Protocol (MCP) connector
 actually requires, what this bridge provides, and the remaining gap between
 them. It is written from verified sources rather than expectation. The
 authentication gap is now closed — the bridge is its own OAuth 2.1
-authorization server — and the public-HTTPS half is now verified end to end
-over a real TLS-terminating ingress. The only hop not exercised is ChatGPT's
-own servers dialling such an endpoint, which needs a ChatGPT account this
-environment does not have; see "Verified through public HTTPS" for exactly
-what was proven and "What is deliberately not claimed" for the remainder.
+authorization server — and the path has been driven end to end over a real
+TLS-terminating ingress, first over a tailnet-restricted HTTPS origin (R18) and
+then over a **public-internet** HTTPS origin (R19). The only hop not exercised
+is ChatGPT's own servers dialling such an endpoint, which needs a ChatGPT
+account this environment does not have; see "Verified through public HTTPS" and
+"Public-internet verification (R19)" for exactly what was proven, and "What is
+deliberately not claimed" for the remainder.
 
 ## Short version
 
@@ -29,8 +31,9 @@ modes:
   no field for it, so bearer alone cannot connect ChatGPT.
 - **OAuth** (`server.oauth_enabled`) — the bridge is its own OAuth 2.1
   authorization server. **This is the mode ChatGPT uses.** It is implemented,
-  unit-tested, and verified live end to end **over public HTTPS**; see
-  "Verified through public HTTPS" for the topology integral to the evidence.
+  unit-tested, and verified live end to end over HTTPS, including over a
+  **public-internet** origin; see "Verified through public HTTPS" and
+  "Public-internet verification (R19)" for the topology integral to the evidence.
 
 Either way, ChatGPT reaches the bridge over the public internet, so you still
 need a reachable HTTPS endpoint or an OpenAI Secure MCP Tunnel. OAuth solves the
@@ -258,11 +261,11 @@ repository.
 - **A live connection from ChatGPT's own infrastructure.** It needs a ChatGPT
   workspace where a custom connector can be added, and that account step is not
   available in this validation environment. The OAuth flow that ChatGPT performs
-  *is* now verified against a **public HTTPS endpoint** (see "Verified through
-  public HTTPS" below) using an automated client that follows the identical
-  discovery, registration, consent, and token steps. The one hop not exercised is
-  ChatGPT's own servers dialling the endpoint and invoking a tool — everything on
-  this side of that hop is proven.
+  *is* verified against a **public-internet HTTPS endpoint** (see "Verified
+  through public HTTPS" and "Public-internet verification (R19)" below) using an
+  automated client that follows the identical discovery, registration, consent,
+  and token steps. The one hop not exercised is ChatGPT's own servers dialling the
+  endpoint and invoking a tool — everything on this side of that hop is proven.
 - **That bearer mode is useless.** It remains the right control for IDE and CLI
   clients, and a meaningful second layer behind a tunnel. It is simply not what
   ChatGPT's connector UI can be configured with.
@@ -276,29 +279,49 @@ repository.
 
 ## Verified through public HTTPS
 
-A deployment was stood up and exercised end to end over a publicly trusted
-HTTPS endpoint. This closes the "final hop from OpenAI's servers" gap as far as
-it can be closed without a ChatGPT account: a real TLS-terminating ingress in
-front of the real bridge, driving the real OAuth + MCP + Agent Server path.
+> **R19 correction — read this first.** R18 described the deployment below as a
+> "public HTTPS endpoint". It was **not** publicly reachable: `tailscale serve`
+> publishes an HTTPS origin **within the tailnet only**. The TLS certificate was
+> publicly trusted and the transport was HTTPS, but an arbitrary internet client
+> could not connect, and the hostname did not resolve in public DNS. The OAuth +
+> MCP + Agent Server evidence below is real and still stands — it was simply
+> gathered over a *tailnet-restricted* HTTPS origin, not the public internet.
+>
+> R19 re-ran the same path over **Tailscale Funnel**, which *is* public, and
+> proved reachability from outside the tailnet (three third-party nodes in
+> Indonesia, India and Iran each got HTTP 200 over trusted TLS). See
+> "Public-internet verification (R19)" below for that evidence and for the
+> precise distinction between TLS trust, HTTPS transport, tailnet access, and
+> public-internet access.
+
+A deployment was stood up and exercised end to end over an HTTPS endpoint with
+a **publicly trusted** Let's Encrypt certificate. A real TLS-terminating ingress
+fronts the real bridge, driving the real OAuth + MCP + Agent Server path.
 
 **Topology** (least-privilege, no new paid infrastructure, no DNS change):
 
 - The bridge runs on the host, bound to `127.0.0.1:8765` only.
-- A **Tailscale** `serve` listener terminates TLS with a publicly trusted
-  Let's Encrypt certificate for the tailnet host
-  `https://<host>.ts.net:8443` and proxies to `127.0.0.1:8765`. Nothing binds
-  a public interface; the Agent Server stays on loopback and is never exposed.
+- A **Tailscale** listener terminates TLS with a publicly trusted Let's Encrypt
+  certificate for the host `https://<host>.ts.net:8443` and proxies to
+  `127.0.0.1:8765`. The Agent Server stays on loopback and is never exposed.
 - `public_base_url` is set to the HTTPS origin. Because the issuer is an origin
   root (no path prefix), RFC 8414 discovery at
   `/.well-known/oauth-authorization-server` resolves correctly — see the
   sub-path caveat under "Deployment constraints" below.
 
-This is *the same code* a Cloudflare Tunnel, Caddy, nginx+TLS, or OpenAI's
-Secure MCP Tunnel would front; only the TLS terminator differs. Tailscale was
-chosen here because it was already installed and authorized on the host, needs
-no DNS record or paid account, and does not open an inbound port.
+Which Tailscale mode you pick decides **who can reach it**:
 
-**What was verified over the public HTTPS endpoint:**
+| Mode | Command | Reachable from | Use when |
+|---|---|---|---|
+| `serve` | `tailscale serve --bg --https=8443 …` | your **tailnet only** | private testing; R18 used this |
+| `funnel` | `tailscale funnel --bg --https=8443 …` | the **public internet** | ChatGPT and any external client; R19 verified this |
+
+This is *the same code* a Cloudflare Tunnel, Caddy, nginx+TLS, or OpenAI's
+Secure MCP Tunnel would front; only the TLS terminator and its reachability
+differ.
+
+**What was verified over the HTTPS endpoint** (R18, tailnet-restricted; R19
+repeated every row over public Funnel with the same results):
 
 | Step | Result |
 |---|---|
@@ -319,7 +342,8 @@ The read-only verification task pointed at a clone of this repository and
 correctly reported branch, short SHA, and a clean working tree — real agent
 output, not an echo.
 
-**Security negatives, repeated against the public HTTPS endpoint:**
+**Security negatives, repeated against the HTTPS endpoint** (R18 tailnet; R19
+repeated every row over public Funnel with the same results):
 
 | Probe | Expected | Observed |
 |---|---|---|
@@ -343,6 +367,62 @@ though its token handler accepts public clients (`none`) — the method ChatGPT
 registers with. A strict client that reads discovery before registering would
 refuse. The bridge now serves metadata that also advertises `none`, with a
 regression test that fails without the fix. See ADR 0004.
+
+### Public-internet verification (R19)
+
+R19 asked a sharper question than R18 did: not "is the certificate trusted?" but
+"can a client **outside the tailnet** reach it?" Four properties are distinct and
+must not be conflated:
+
+| Property | R18 (`tailscale serve`) | R19 (`tailscale funnel`) |
+|---|---|---|
+| Trusted TLS certificate | yes (Let's Encrypt) | yes (Let's Encrypt) |
+| HTTPS transport | yes | yes |
+| Reachable from the tailnet | yes | yes |
+| **Reachable from the public internet** | **no** | **yes** |
+| Reachable by ChatGPT's servers | not tested | not tested (needs an account) |
+
+**How R19 proved public reachability** (all from the same host, with the bridge
+still bound to `127.0.0.1:8765` and the Agent Server still on loopback):
+
+1. **Public DNS.** With Funnel on, `little-mac.tail8f4150.ts.net` resolves on
+   public resolvers (`1.1.1.1`) to Tailscale's public ingress IPs
+   `208.111.34.11` / `208.111.35.209`. With Serve only, it did not resolve
+   publicly at all.
+2. **Routing.** `route -n get 208.111.34.11` goes via the physical WAN gateway
+   (`192.168.1.1`, interface `en1`); the tailnet address `100.86.241.18` goes via
+   `utun5`. So traffic to the ingress IP leaves over the internet, not the tunnel.
+3. **Third-party vantage points.** `check-host.net` nodes in **Indonesia, India
+   and Iran** each fetched `https://…:8443/healthz` and received **HTTP 200** from
+   `208.111.34.11` / `208.111.35.209`. This is the decisive, off-host evidence:
+   clients on unrelated networks reached the bridge.
+4. **Trusted TLS from the public IP.** `openssl s_client -connect 208.111.34.11:8443
+   -servername …` returns `Verify return code: 0 (ok)`, `CN=little-mac.tail8f4150.ts.net`,
+   issuer `Let's Encrypt`, SAN matching the host.
+5. **Full workflow over the public path.** A client pinned (via forced DNS) to
+   `208.111.34.11` completed the entire path — 22/22 checks: discovery metadata,
+   PRM, dynamic registration, authorize → consent → code, PKCE token exchange,
+   MCP `initialize` + `tools/list` (8 tools), `check_environment`, `create_task` →
+   `completed` (task `6bcc7d86-fdba-4aff-b65f-795626b19c59`), `get_task_result`
+   (real read-only report of branch/SHA/clean tree), refresh rotation, and
+   re-initialisation with the refreshed token.
+6. **Security negatives over the public path.** 13/13 held: no token `401`,
+   bad token `401`, bad `Origin` `401`, spoofed `X-Forwarded-*` `401`, forged
+   consent `400`, unregistered client `400`, oversize body `413`, code reuse
+   `400`, wrong PKCE `400`, wrong-audience token `401`, pairing lockout `429`,
+   refresh rotation (old token `400`), error bodies redacted (no internal
+   host/port/secret).
+7. **Blast radius.** The Agent Server (`:18000`) and the raw bridge (`:8765`)
+   were **not** reachable on the public IPs (`connection refused`); only the
+   `:8443` HTTPS origin is funneled. The host's existing `:443` app stayed
+   `tailnet only`.
+
+**What R19 did *not* prove.** ChatGPT's own infrastructure completing the
+handshake and invoking a tool. That requires configuring a connector in a
+ChatGPT account and observing it call the bridge; it was not available in this
+environment. Everything on the bridge side of that hop is proven over the public
+internet; the ChatGPT-originated call is not.
+
 
 ### Deployment constraints and caveats (honest limits)
 

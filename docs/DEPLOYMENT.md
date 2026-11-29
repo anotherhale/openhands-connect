@@ -154,12 +154,13 @@ boundary of a real ChatGPT account** (see "Verified ingress" below and
    client; you supply a `tunnel_id` and a `CONTROL_PLANE_API_KEY`. This keeps
    the Agent Server private and needs no inbound port. Not run here — it needs
    those OpenAI-side credentials.
-2. **Public HTTPS ingress with OAuth (verified here).** Terminate TLS at any
-   ingress you control and let the bridge be the OAuth 2.1 authorization server
+2. **HTTPS ingress with OAuth (verified here).** Terminate TLS at any ingress
+   you control and let the bridge be the OAuth 2.1 authorization server
    (`server.oauth_enabled`, see below). It serves RFC 8414/9728 metadata,
    dynamic registration, PKCE, and a consent gate on an operator pairing code.
-   This path was driven end to end over a **publicly trusted HTTPS endpoint**
-   with a real TLS terminator; see the verified recipe below.
+   This path was driven end to end over a real TLS-terminating ingress; R19
+   additionally proved it **reachable from the public internet** (see the two
+   Tailscale modes below and "Verified ingress" for the recipe).
 
 ### Verified ingress: TLS-terminating proxy to a loopback bridge
 
@@ -169,14 +170,27 @@ no paid account, and no inbound port:
 - The bridge binds `127.0.0.1:8765` only; the Agent Server stays on loopback and
   is never published.
 - A TLS terminator publishes an `https://` origin in front of it with a
-  publicly trusted certificate. The verified terminator was **Tailscale
-  `serve`** (Let's Encrypt cert, outbound-only, no inbound port). Equivalent:
-  Caddy, nginx + certbot, or Cloudflare Tunnel. Only the terminator differs —
-  the bridge config and its security checks are identical.
+  publicly trusted certificate. Equivalent terminators: Tailscale (serve or
+  funnel), Caddy, nginx + certbot, or Cloudflare Tunnel. Only the terminator and
+  its reachability differ — the bridge config and its security checks are
+  identical.
 - `public_base_url` is that HTTPS **origin** (no path prefix — see the caveat
   below).
 
-Tailscale `serve` recipe (replace the host with your tailnet name):
+**Tailscale has two modes and they differ in *reachability*, not in TLS:**
+
+| Mode | Command | Reachable from | Certificate |
+|---|---|---|---|
+| `serve` | `tailscale serve --bg --https=8443 …` | **tailnet only** | Let's Encrypt |
+| `funnel` | `tailscale funnel --bg --https=8443 …` | **public internet** | Let's Encrypt |
+
+`serve` is convenient for private testing but an external client (including
+ChatGPT) cannot reach it; its hostname does not even resolve in public DNS. Use
+`funnel` when the bridge must be reachable from the internet. Funnel only
+permits ports **443, 8443, 10000**; `:8443` is a safe default that does not
+collide with an existing `:443` site.
+
+Tailscale `funnel` recipe (public; replace the host with your tailnet name):
 
 ```bash
 # Bridge on loopback only.
@@ -184,15 +198,25 @@ OH_CONNECT_CONFIG=/etc/openhands-connect/environments.yaml \
 OH_CONNECT_PAIRING_CODE="$(python -c 'import secrets;print(secrets.token_urlsafe(24))')" \
   openhands-connect --transport http            # binds 127.0.0.1:8765
 
-# Publish an HTTPS origin for it, proxying to loopback. Tailscale obtains a
-# publicly trusted cert automatically; nothing binds a public interface.
-tailscale serve --bg --https=8443 http://127.0.0.1:8765
-# -> https://<host>.<tailnet>.ts.net:8443  is now the public base URL
+# Publish a PUBLIC HTTPS origin for it, proxying to loopback. Tailscale obtains
+# a publicly trusted cert and exposes the funnel port to the internet; the
+# bridge itself still binds nothing but 127.0.0.1.
+tailscale funnel --bg --https=8443 http://127.0.0.1:8765
+# -> https://<host>.<tailnet>.ts.net:8443  is now the PUBLIC base URL
+
+# Verify public reachability from outside your network, e.g. with a public
+# HTTP checker or a client pinned to the public ingress IP; do not rely on
+# `curl` from the host itself, which may route over the tailnet.
 ```
 
-Set `server.public_base_url: https://<host>.<tailnet>.ts.net:8443` in the
-config to match. Do **not** put credentials in the URL or in the compose file;
-the pairing code comes from the environment.
+For tailnet-only testing, substitute `tailscale serve` and treat the URL as
+private. Set `server.public_base_url: https://<host>.<tailnet>.ts.net:8443` in
+the config to match. Do **not** put credentials in the URL or in the compose
+file; the pairing code comes from the environment.
+
+**Only the funnel port is exposed.** The Agent Server (`:18000`) and the raw
+bridge (`:8765`) stay unreachable from the internet; verify with a request to
+`http://<public-ip>:18000` and `:8765`, which should be refused.
 
 **Caveat — use an origin-root issuer.** The SDK serves authorization-server
 metadata only at `/.well-known/oauth-authorization-server` (no issuer-path

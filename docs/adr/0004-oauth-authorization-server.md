@@ -121,12 +121,17 @@ follow-up for multi-replica deployments, alongside the shared rate limiter ADR
   connect. `build_http_app` now inserts a corrected metadata route ahead of the
   SDK's, advertising `none` as well, keeping every other field identical. Guarded
   by an assertion in the discovery test that fails when the override is removed.
-- **Verified over public HTTPS.** The full OAuth + MCP + Agent Server path was
-  driven against a publicly trusted HTTPS endpoint (Tailscale `serve` terminating
-  TLS in front of a loopback bridge). See "Verified through public HTTPS" in
-  `docs/CHATGPT-INTEGRATION.md` for the evidence tables. What remains unverified
-  is only ChatGPT's own infrastructure dialling the endpoint, which needs a
-  ChatGPT account.
+- **Verified over HTTPS, and (R19) over the public internet.** R18 drove the full
+  OAuth + MCP + Agent Server path against a publicly trusted HTTPS endpoint
+  (Tailscale `serve` terminating TLS in front of a loopback bridge) — but
+  `serve` is **tailnet-only**, so R18 did not prove public reachability. R19
+  repeated it over **Tailscale `funnel`** and proved reachability from outside
+  the tailnet: third-party nodes in three countries got `HTTP 200`, and a client
+  pinned to the public ingress IP completed the whole workflow with all security
+  negatives holding and the Agent Server still unreachable from the internet.
+  See "Verified through public HTTPS" and "Public-internet verification (R19)"
+  in `docs/CHATGPT-INTEGRATION.md`. What remains unverified is only ChatGPT's own
+  infrastructure dialling the endpoint, which needs a ChatGPT account.
 - **Constraint:** an origin-root issuer is required for RFC 8414 discovery to
   resolve; a sub-path mount is not supported. OAuth state remains in-memory, so a
   restart forces re-authorization.
